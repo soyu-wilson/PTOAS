@@ -27,6 +27,8 @@ from ptoas.mlir.ir import (
 )
 
 from ._ops_common import _validate_reduction_element_type
+from ._ops_common import _normalize_enum_attr
+from ._ops_core import unspecified_value as _unspecified_value
 from ._scalar_coercion import coerce_scalar_to_type
 from ._diagnostics import deprecated
 from ._surface_values import _coerce_index_value, _try_get_constant_index, unwrap_surface_value, wrap_surface_value
@@ -53,14 +55,6 @@ def _missing_vmi_support_error(op_name: str) -> NotImplementedError:
         f"{op_name} is not available in the current PTO Python bindings or "
         "backend support. Rebuild PTO Python bindings and update VMI support "
         "for this operation before using the PTODSL pto.vmi surface."
-    )
-
-
-def _unsupported_vmi_feature_error(op_name: str, feature: str) -> NotImplementedError:
-    return NotImplementedError(
-        f"{op_name} {feature} is not available in the current generated VMI "
-        "binding/backend support; update the PTO bindings or use an explicit "
-        "supported VMI form."
     )
 
 
@@ -247,6 +241,48 @@ def _validate_vmi_vcvt_bf16x2_pair(source_type, result_type, *, context: str) ->
     return False
 
 
+# `rounding` tokens accepted per conversion direction. Mirrors the VMI
+# conversion contract (docs/isa/vmi-isa/06-convert.md) and the ptoas verifier
+# (lib/PTO/IR/VMI/VMICvt.cpp): FpToSi/FpToUi accept R/A/F/C/Z (F = floor,
+# C = ceil; H is not part of that contract), fp narrowing accepts R/A/H/Z, and
+# the packed bf16x2 -> f4x2 narrow accepts the full R/A/F/C/Z set.
+_VMI_FP_TO_INT_ROUNDING = ("R", "A", "F", "C", "Z")
+_VMI_FP_NARROW_ROUNDING = ("R", "A", "H", "Z")
+_VMI_PACKED_FP4_ROUNDING = ("R", "A", "F", "C", "Z")
+
+
+def _vmi_vcvt_rounding_modes(source_elem, result_elem, *, is_bf16x2_to_f4x2):
+    if is_bf16x2_to_f4x2:
+        return _VMI_PACKED_FP4_ROUNDING
+    if _is_vmi_float_element_type(source_elem) and not _is_vmi_float_element_type(
+        result_elem
+    ):
+        return _VMI_FP_TO_INT_ROUNDING
+    # FpNarrow (including the same-width bf16<->f16 forms) is the only other
+    # direction that accepts `rounding`. Other directions keep the historical
+    # set so the ptoas verifier still reports the misuse.
+    return _VMI_FP_NARROW_ROUNDING
+
+
+def _vmi_vcvt_requires_saturate(source_elem, result_elem):
+    """``requiresSat`` of the vcvt contract row for this element-type pair."""
+    src_bits = _type_bit_width(source_elem, context="pto.vmi.vcvt(..., saturate=...)")
+    dst_bits = _type_bit_width(result_elem, context="pto.vmi.vcvt(..., saturate=...)")
+    src_is_fp = _is_vmi_float_element_type(source_elem)
+    dst_is_fp = _is_vmi_float_element_type(result_elem)
+    if src_is_fp and not dst_is_fp:
+        # Of the FpToSi/FpToUi rows only f16 -> si32 widens into a 32-bit
+        # destination, and there the contract forbids `saturate` because no
+        # overflow is possible.
+        return not (F16Type.isinstance(source_elem) and dst_bits == 32)
+    if src_is_fp and dst_is_fp:
+        if src_bits > dst_bits:
+            return True
+        # Same-width fp-to-fp: only bf16 -> f16 saturates (f16 -> bf16 forbids it).
+        return BF16Type.isinstance(source_elem) and F16Type.isinstance(result_elem)
+    return src_bits > dst_bits
+
+
 def _normalize_vmi_vcvt_rounding(mode, *, context: str, allowed=None):
     token = mode
     if not isinstance(token, str):
@@ -254,7 +290,7 @@ def _normalize_vmi_vcvt_rounding(mode, *, context: str, allowed=None):
         if "." in token:
             token = token.rsplit(".", 1)[-1]
     normalized = token.strip().upper()
-    allowed_modes = set(allowed or {"R", "A", "H", "Z"})
+    allowed_modes = set(allowed or _VMI_FP_NARROW_ROUNDING)
     if normalized not in allowed_modes:
         expected = ", ".join(sorted(allowed_modes))
         raise ValueError(
@@ -296,7 +332,11 @@ def _normalize_vcvt_options(
         rounding = _normalize_vmi_vcvt_rounding(
             rounding,
             context=rounding_context,
-            allowed={"R", "A", "F", "Z", "C"} if is_bf16x2_to_f4x2 else None,
+            allowed=_vmi_vcvt_rounding_modes(
+                source_type.element_type,
+                result_type.element_type,
+                is_bf16x2_to_f4x2=is_bf16x2_to_f4x2,
+            ),
         )
     elif is_bf16x2_to_f4x2:
         rounding = "R"
@@ -311,12 +351,13 @@ def _normalize_vcvt_options(
             f"{context} does not support saturate for "
             "f4E1M2x2/f4E2M1x2 -> bf16x2 conversion"
         )
-    if saturate is None:
-        src_bits = _type_bit_width(source_type.element_type, context=context)
-        dst_bits = _type_bit_width(result_type.element_type, context=context)
-        src_is_fp = _is_vmi_float_element_type(source_type.element_type)
-        dst_is_fp = _is_vmi_float_element_type(result_type.element_type)
-        if not is_bf16x2_pair and (src_bits > dst_bits or (src_is_fp and not dst_is_fp)):
+    if saturate is None and not is_bf16x2_pair:
+        # Default only for contract rows that actually require saturation.
+        # f16 -> si32 widens into a 32-bit destination and the contract forbids
+        # `saturate` there, so it must stay absent.
+        if _vmi_vcvt_requires_saturate(
+            source_type.element_type, result_type.element_type
+        ):
             saturate = "SAT"
     return rounding, saturate
 
@@ -515,9 +556,61 @@ def _derive_hist_result_type(acc, *, context: str):
     )
 
 
-def _derive_vgather_result_type(source, offsets, *, context: str):
+def _normalize_indexed_offsets(offsets, *, context: str, loc=None, ip=None):
+    """Interpret integer offsets as same-width unsigned element positions.
+
+    This is a bit-preserving DSL adaptation, not a bounds check or an integer
+    width conversion. The memory op's verifier still owns payload/index-width
+    compatibility, including its 16-bit/32-bit offset requirements.
+    """
     offsets_type = _as_vmi_vreg_type(_type_of(offsets), context=context)
-    result_elem_type = _pointer_element_type(_type_of(source), context=context)
+    element_type = offsets_type.element_type
+    if not IntegerType.isinstance(element_type):
+        raise TypeError(f"{context} requires integer offset vector elements")
+    integer_type = IntegerType(element_type)
+    if integer_type.width not in (8, 16, 32):
+        raise TypeError(f"{context} requires 8-bit, 16-bit or 32-bit integer offsets")
+    _check_vmi_lane_count(offsets_type.element_count, context=f"{context} offsets")
+    if integer_type.is_unsigned:
+        return offsets
+    return _VMINamespace.vinterpret_cast(
+        offsets, IntegerType.get_unsigned(integer_type.width), loc=loc, ip=ip
+    )
+
+
+def _indexed_memory_element_bit_width(type_obj, *, context: str):
+    """Return payload storage width without changing arithmetic type support."""
+    if _isinstance_pto_type(type_obj, "HiF8x2Type"):
+        return 16
+    if any(
+        _isinstance_pto_type(type_obj, type_name)
+        for type_name in ("HiF8Type", "F8E8M0Type")
+    ):
+        return 8
+    return _type_bit_width(type_obj, context=context)
+
+
+def _prepare_indexed_offsets(
+    offsets, payload_element_type, *, context: str, loc=None, ip=None
+):
+    """Normalize bits, then zero-extend carriers to the hardware index width.
+
+    B32 memory accepts 8/16-bit carriers by widening them to ui32; B8/B16
+    memory widens only byte carriers to ui16. Wider offsets are never narrowed.
+    """
+    offsets = _normalize_indexed_offsets(offsets, context=context, loc=loc, ip=ip)
+    element_type = _vmi_element_type(_type_of(offsets), context=context)
+    payload_bits = _indexed_memory_element_bit_width(payload_element_type, context=context)
+    target_bits = 32 if payload_bits == 32 else 16
+    if IntegerType(element_type).width < target_bits:
+        offsets = _VMINamespace.vcvt(
+            offsets, IntegerType.get_unsigned(target_bits), loc=loc, ip=ip
+        )
+    return offsets
+
+
+def _derive_vgather_result_type(result_elem_type, offsets, *, context: str):
+    offsets_type = _as_vmi_vreg_type(_type_of(offsets), context=context)
     # 8-bit integer sources use the B16 gather promotion path (i8 -> i16,
     # ui8 -> ui16, si8 -> si16).
     if IntegerType.isinstance(result_elem_type):
@@ -760,9 +853,21 @@ def _emit_reduce(
 
 
 class _VMINamespace:
-    vreg = staticmethod(vmi_vreg_type)
-    mask = staticmethod(vmi_mask_type)
+    vreg_type = staticmethod(vmi_vreg_type)
+    mask_type = staticmethod(vmi_mask_type)
     bf16x2 = _vmi_bf16x2
+
+    @staticmethod
+    def vreg(lanes, dtype, *, loc=None, ip=None):
+        """Create an unspecified VMI vector SSA value with the given type."""
+        result_type = _resolve(vmi_vreg_type(lanes, dtype))
+        return _unspecified_value(result_type, loc=loc, ip=ip)
+
+    @staticmethod
+    def mask(lanes, *, loc=None, ip=None):
+        """Create an unspecified VMI mask SSA value with the given type."""
+        result_type = _resolve(vmi_mask_type(lanes))
+        return _unspecified_value(result_type, loc=loc, ip=ip)
 
     @staticmethod
     def vload(
@@ -961,7 +1066,26 @@ class _VMINamespace:
         """Emit VMI vector multiplication, selecting vector or scalar form by type."""
         return _emit_binary_or_vec_scalar("vmul", "vmuls", lhs, rhs, mask, commutative=True, **kw)
 
-    vdiv = staticmethod(lambda lhs, rhs, mask=None, **kw: _emit_binary("vdiv", lhs, rhs, mask, **kw))
+    @staticmethod
+    def vdiv(lhs, rhs, mask=None, *, precision=None, pmode=None, loc=None, ip=None):
+        """Emit VMI division, optionally requesting the A5 correctly-rounded path.
+
+        ``precision`` names the AscendC division algorithm, e.g.
+        ``precision="0ulp_ftz_true"`` (or ``pto.DivPrecision.Precision0UlpFtzTrue``):
+        it annotates the op with ``precisionType`` and the VPTO SoftLib expansion
+        materialises the matching sequence.
+        """
+        result = _emit_binary("vdiv", lhs, rhs, mask, pmode=pmode, loc=loc, ip=ip)
+        if precision is not None:
+            attr = _normalize_enum_attr(
+                precision,
+                enum_cls=_pto.DivPrecision,
+                attr_cls=_pto.DivPrecisionAttr,
+                context="pto.vmi.vdiv precision",
+            )
+            unwrap_surface_value(result).owner.attributes["precisionType"] = attr
+        return result
+
 
     @staticmethod
     def vmax(lhs, rhs, mask=None, **kw):
@@ -1123,8 +1247,6 @@ class _VMINamespace:
         loc=None,
         ip=None,
     ):
-        if mask is not None:
-            raise _unsupported_vmi_feature_error("pto.vmi.vcvt", "masked form")
         result_type = _derive_vcvt_result_type(source, to_dtype, context="pto.vmi.vcvt(...)")
         source_type = _as_vmi_vreg_type(
             _type_of(source),
@@ -1156,6 +1278,7 @@ class _VMINamespace:
             "vcvt",
             result_type,
             _raw(source),
+            mask=None if mask is None else _raw(mask),
             rounding=rounding,
             saturate=saturate,
             pmode=pmode,
@@ -1320,9 +1443,17 @@ class _VMINamespace:
 
     @staticmethod
     def vgather(source, offsets, mask, *, pmode=None, loc=None, ip=None):
+        source_element_type = _pointer_element_type(_type_of(source), context="pto.vmi.vgather(...)")
+        offsets = _prepare_indexed_offsets(
+            offsets,
+            source_element_type,
+            context="pto.vmi.vgather(...)",
+            loc=loc,
+            ip=ip,
+        )
         return _call_value(
             "vgather",
-            _derive_vgather_result_type(source, offsets, context="pto.vmi.vgather(...)"),
+            _derive_vgather_result_type(source_element_type, offsets, context="pto.vmi.vgather(...)"),
             _raw(source),
             _raw(offsets),
             _required_mask(mask, context="pto.vmi.vgather(...)"),
@@ -1350,6 +1481,13 @@ class _VMINamespace:
 
     @staticmethod
     def vscatter(value, destination, offsets, mask, *, pmode=None, loc=None, ip=None):
+        offsets = _prepare_indexed_offsets(
+            offsets,
+            _vmi_element_type(_type_of(value), context="pto.vmi.vscatter(...)"),
+            context="pto.vmi.vscatter(...)",
+            loc=loc,
+            ip=ip,
+        )
         _check_vmi_operand_lanes(
             (("value", value), ("offsets", offsets)),
             mask,

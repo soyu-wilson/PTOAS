@@ -50,7 +50,7 @@ include/PTO/IR/VMIAttrs.td
 include/PTO/IR/VMITypeDefs.td
 include/PTO/IR/VMIOps.td
 lib/PTO/IR/VMI.cpp
-lib/PTO/Transforms/VMI/VMILayoutAssignment.cpp
+lib/PTO/Transforms/VMI/Layout/VMILayoutAssignment.cpp
 lib/PTO/Transforms/VMIToVPTO.cpp
 lib/PTO/Transforms/Passes/PTOValidateVMIIR.cpp
 test/lit/vmi_new/
@@ -231,14 +231,14 @@ Semantic validation layer:
   只检查阶段输入/输出是否满足 contract。它是 hard gate，不做 repair。
 
 Layout solving layer:
-  lib/PTO/Transforms/VMI/VMILayoutAssignment.cpp
+  lib/PTO/Transforms/VMI/Layout/VMILayoutAssignment.cpp
 
   负责从 producer/consumer/control-flow/call 关系解出每个 logical value 的 layout，
   然后把结果写回 type 或 ensure_* helper。
 
 Layout support query layer:
   include/PTO/Transforms/VMILayoutSupport.h
-  lib/PTO/Transforms/VMI/VMILayoutSupport.cpp
+  lib/PTO/Transforms/VMI/LayoutSupport/VMILayoutSupport.cpp
 
   只放跨阶段共享的纯查询：cast layout fact、group_reduce layout fact、
   ensure_* materialization support、layout-aware store support 等。它可以被
@@ -253,7 +253,7 @@ Layout support query layer:
 Layout optimization layer:
   lib/PTO/Transforms/VMILayoutFold.cpp
   lib/PTO/Transforms/VMILayoutRematerialize.cpp
-  lib/PTO/Transforms/VMI/VMILayoutSinkMaterialization.cpp
+  lib/PTO/Transforms/VMI/Layout/VMILayoutSinkMaterialization.cpp
   lib/PTO/Transforms/VMILegalizeArithSelect.cpp
 
   负责在 layout-assigned VMI IR 内做 legal-to-legal 改写。它可以让公共 canonicalize/cse
@@ -362,7 +362,7 @@ lib/PTO/Transforms/Passes/PTOValidateVMIIR.cpp
     producer gate requires surface VMI; layout gate requires assigned VMI
     non-signature attributes reject nested VMI at either stage
 
-lib/PTO/Transforms/VMI/VMILayoutAssignment.cpp
+lib/PTO/Transforms/VMI/Layout/VMILayoutAssignment.cpp
   pass:
     VMILayoutAssignmentPass
   core object:
@@ -386,7 +386,7 @@ lib/PTO/Transforms/VMI/VMILayoutAssignment.cpp
 
 lib/PTO/Transforms/VMILayoutFold.cpp
 lib/PTO/Transforms/VMILayoutRematerialize.cpp
-lib/PTO/Transforms/VMI/VMILayoutSinkMaterialization.cpp
+lib/PTO/Transforms/VMI/Layout/VMILayoutSinkMaterialization.cpp
 lib/PTO/Transforms/VMILegalizeArithSelect.cpp
   pass:
     VMILayoutFoldPass
@@ -458,12 +458,12 @@ source file                                pass                         primary 
 -----------------------------------------  ---------------------------  ---------------------------------------------
 lib/PTO/Transforms/Passes/PTOValidateVMIIR.cpp    pto-validate-vmi-ir          Operation::walk + recursive type/attr scan
 lib/PTO/Transforms/Passes/PTOValidateVMIIR.cpp    pto-validate-vmi-layout-ir   Operation::walk + recursive type/attr scan
-lib/PTO/Transforms/VMI/VMILayoutAssignment.cpp vmi-layout-assignment        module-level union-find solver + IRRewriter
+lib/PTO/Transforms/VMI/Layout/VMILayoutAssignment.cpp vmi-layout-assignment        module-level union-find solver + IRRewriter
 lib/PTO/Transforms/VMILayoutFold.cpp
                                           vmi-layout-fold     Pattern-free local IR rewrite
 lib/PTO/Transforms/VMILayoutRematerialize.cpp
                                           vmi-layout-rematerialize      Pattern-free local IR rewrite
-lib/PTO/Transforms/VMI/VMILayoutSinkMaterialization.cpp
+lib/PTO/Transforms/VMI/Layout/VMILayoutSinkMaterialization.cpp
                                           vmi-layout-sink-materialization
                                                                        Pattern-free local IR rewrite
 lib/PTO/Transforms/VMILegalizeArithSelect.cpp
@@ -2497,7 +2497,7 @@ Slice 2 完成条件：
 ```text
 recommended pass name: vmi-layout-assignment
 anchor: ModuleOp
-source file: lib/PTO/Transforms/VMI/VMILayoutAssignment.cpp
+source file: lib/PTO/Transforms/VMI/Layout/VMILayoutAssignment.cpp
 ```
 
 `vmi-layout-assignment` 必须是 module 级 pass。函数参数、`func.return` operand、
@@ -2944,7 +2944,8 @@ pto.vmi.vadd / vsub / vmul / vdiv / vmin / vmax / vneg / vabs / vsqrt / vexp / v
   every target op. Direct lowering must also preflight the concrete VPTO/VISA
   element contract before OneToN rewriting:
     vadd/vsub/vmul -> pto.vadd/vsub/vmul support the corresponding floating or integer element types
-    vdiv -> pto.vdiv supports f16/f32 floating types
+    vdiv -> pto.vdiv supports f16/f32 floating types. i16/i32 are 
+    materialized through the A5 software library.
     vmin/vmax -> pto.vmin/vmax support the corresponding floating or integer element types
     vneg/vabs/vsqrt/vexp/vln/vrelu -> the matching VPTO op and its element-type contract
   bf16/f8 remain legal VMI float-like semantic types for the ops whose VMI
@@ -3277,9 +3278,17 @@ pto.vmi.group_broadcast:
     source must carry #pto.vmi.layout<num_groups = G, slots = K> with one
     logical lane per group
     result may be contiguous with full physical chunks
-    result may also be deinterleaved when S is large enough that every physical
-    result chunk stays inside one logical group, for example N=512, G=2, S=256,
-    L=64, deinterleaved=4.  If the source is
+    result may also be deinterleaved or block_deinterleaved with full physical
+    chunks when every physical result chunk stays inside one logical group, for
+    example N=512, G=2, S=256, L=64, deinterleaved=4
+    a small-group split result (S < L) is accepted as well.  A split with
+    factor f keeps N / f logical lanes in each L-lane physical chunk, so when
+    N / f is smaller than L the rest of that chunk is padding, for example
+    N=128, G=4, S=32, L=64, deinterleaved=4 (f=4) holds 32 logical lanes and
+    32 padding lanes per chunk.  Padding lanes are not logical lanes: the
+    per-chunk lowering skips them and verifies every mapped non-padding lane
+    against the chunk's group selector ramp, so partial/tail physical chunks
+    are accepted for these layouts.  If the source is
     #pto.vmi.layout<num_groups = G, slots = 1>, the source physical part is
     selected by group id rather than by source chunk id.
     derived group size S must divide or be a multiple of L for canonical
@@ -3288,13 +3297,17 @@ pto.vmi.group_broadcast:
     slots. Lower by
     creating an index vector [0...0, 1...1, ...] and applying pto.vselr to the
     corresponding source chunk.
+    if result is deinterleaved or block_deinterleaved, lower each physical
+    result chunk with pto.vselr over a group selector ramp.
     if S >= L and each result physical chunk belongs to one group, lower by
     duplicating the first lane of that group's source chunk with pto.vdup LOWEST.
   unsupported cases:
-    partial/tail physical chunks
+    a contiguous result with partial/tail physical chunks: a dense result maps
+    one logical lane per physical lane, so its padding lanes have no selector
+    plan
     derived group size S that neither divides nor is a multiple of L
     deinterleaved small-group broadcast where one physical result chunk needs
-    values from multiple source chunks
+    values from multiple source chunks; the per-chunk mapping check rejects it
 
 pto.vmi.reduce_maxf / reduce_minf / reduce_maxi / reduce_mini:
   semantic:
@@ -3788,6 +3801,11 @@ f32 <-> 8-bit fp-like, *spine-scoped composite* path (pure narrow round trip):
 
 `group_broadcast_load` E2B explicitization (`vmi-expand-implicit-ensure-layouts`):
 
+This pass is opt-in and is not part of the default PTOAS semantic pipeline. The
+default pipeline preserves the layout selected by the solver so any
+materialization cost remains represented by the solver's cost graph. Callers
+that need the compatibility rewrite below can add the pass explicitly.
+
 The layout solver keeps the direct E2B layout as a lowering *preference*, so a
 `group_broadcast_load` result can still be materialized as contiguous, where
 vmi-to-vpto cannot lower a multi-part contiguous E2B form as one packet. The
@@ -3961,7 +3979,8 @@ vmi.scatter:
     if mask[lane] is true, memory[base + indices[lane]] = value[lane]
     if mask[lane] is false, no memory write occurs for that lane
     indices are interpreted in element units, not bytes
-    all active lanes must have pairwise-distinct indices; duplicate active indices violate the VMI scatter contract
+    duplicate active indices are allowed: when two or more active lanes share
+    an index only one write is guaranteed and the written value is undefined
   layout assignment:
     value and indices uses are requested as contiguous
     mask use is requested as contiguous with granularity derived from value element width
@@ -4377,7 +4396,7 @@ Current implementation status:
 
 ```text
 include/PTO/Transforms/VMILayoutSupport.h
-lib/PTO/Transforms/VMI/VMILayoutSupport.cpp
+lib/PTO/Transforms/VMI/LayoutSupport/VMILayoutSupport.cpp
   central table-driven source for legal/preferred layout facts:
     dense/group load and store layouts
     masked load/store data-mask layout relations
@@ -4523,11 +4542,11 @@ If any answer is no, the slice is not ready to be treated as complete.
    lib/PTO/IR/VMI.cpp
 
 3. layout assignment facts:
-   lib/PTO/Transforms/VMI/VMILayoutAssignment.cpp
+   lib/PTO/Transforms/VMI/Layout/VMILayoutAssignment.cpp
 
 4. shared layout support, when the fact crosses stages:
    include/PTO/Transforms/VMILayoutSupport.h
-   lib/PTO/Transforms/VMI/VMILayoutSupport.cpp
+   lib/PTO/Transforms/VMI/LayoutSupport/VMILayoutSupport.cpp
 
 5. vmi-to-vpto preflight:
    lib/PTO/Transforms/VMIToVPTO.cpp::verifySupportedVMIToVPTOOps

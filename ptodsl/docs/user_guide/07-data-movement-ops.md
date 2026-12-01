@@ -782,9 +782,9 @@ locations using unsigned element offsets relative to `buf`.
 | 64 lanes of b32 data | 64 lanes of `i32` or `ui32` | `b32` | 64 |
 
 For b8 data, request `i` stores `vec[2 * i]`; odd-numbered source bytes are
-ignored. The destination is `buf + unsigned(offsets[i])` in elements. If
-multiple active requests use the same offset, only one write is guaranteed and
-the winning request is implementation-defined.
+ignored. The destination is `buf + unsigned(offsets[i])` in elements. Duplicate
+active offsets are allowed: if multiple active requests use the same offset,
+only one write is guaranteed and the written value is undefined.
 
 **Returns**: None (side-effect operation).
 
@@ -792,7 +792,20 @@ the winning request is implementation-defined.
 
 ### Stateful store family
 
-For streaming unaligned stores with explicit alignment threading:
+For streaming unaligned stores with explicit alignment threading.
+
+**`vstus` and `vstur` are not interchangeable.** `vstus` is the
+non-squeezed form: its length is the scalar `offset` operand. `vstur` is the
+register-update form: its length is read from SPR `SQZN`, which only
+`pto.vsqz` writes, and only when the `VSQZ #st` hint is 1. `pto.init_align`
+only creates the SSA align-state carrier and does **not** initialize `SQZN`
+(its reset value is Undefined), so a `vstur` whose value is not produced by a
+`vsqz` (directly or through `pto.vbitcast`) is invalid: the store length —
+and therefore whether and what it writes — is undefined. The emitter sets
+`VSQZ #st=1` only for that value chain. Emit the squeeze producer on this
+value, or use `vstus` for a non-squeezed unaligned store. See
+[`pto.vstur` in the ISA reference](../../../docs/isa/micro-isa/03-vector-load-store.md#ptovstur)
+and the [`vsqz` store example](08-compute-operations.md#829-vector-rearrangement).
 
 #### `pto.vstus(align_in: AlignType, offset: Index, vec: VRegType, buf: PtrType) -> AlignType`
 
@@ -817,7 +830,21 @@ For streaming unaligned stores with explicit alignment threading:
 
 #### `pto.vstur(align_in: AlignType, vec: VRegType, buf: PtrType, mode: PostUpdate = PostUpdate.OFF) -> AlignType`
 
-**Description**: Register-update unaligned store. Updates only residual alignment state without base pointer update.
+**Description**: Register-update unaligned store. Updates only residual alignment state without base pointer update. The store length is not an operand: it is read from SPR `SQZN`.
+
+**SQZN requirement**: `vstur` requires its `vec` operand to be produced
+by a `pto.vsqz` directly or through `pto.vbitcast` — the value-chain form
+for which the emitter sets `VSQZ #st=1`. Only `VSQZ` writes `SQZN`;
+`pto.init_align` does not initialize it (its reset value is Undefined), and
+the AR-only `SPRCLR` / `SPRSTI` / `SPRSTS` ops do not touch it. If `SQZN`
+is Undefined, the store length — and therefore whether and what the store
+writes — is undefined, so the verifier rejects the sequence. Use `vstus` when
+the store is not squeezed.
+
+**Pairing limitation**: the verifier checks only the producer/value chain. The
+ISA also requires `#VSTUR == #(VSQZ with #st=1)` and a `VSTUR` between two
+such `VSQZ` (`visa.txt:311`-`:312`, `:5662`-`:5663`); that FIFO
+pairing and ordering remain the programmer's/emitter's responsibility.
 
 **Parameters**:
 
@@ -857,16 +884,38 @@ For streaming unaligned stores with explicit alignment threading:
 
 ---
 
-**Unaligned store stream pattern** — prime, thread, flush:
+**Unaligned store stream pattern (non-squeezed)** — prime, thread, flush:
 
 <!-- ptodsl-doc-test: {"mode":"compile_fragment","fixture":"data_movement.grouped_dma_ptrs","symbol":"data_movement_grouped_dma_ptrs_probe","compile":{}} -->
 ```python
 align = pto.init_align()
 vec0 = pto.vlds(ub_src_f32, pto.const(0))
-align = pto.vstur(align, vec0, ub_dst_f32, pto.PostUpdate.OFF)
+align = pto.vstus(align, pto.const(0), vec0, ub_dst_f32)
 align = pto.vstus(align, pto.const(32), vec0, ub_dst_f32)
 pto.vstas(align, ub_dst_f32, pto.const(64))
 ```
+
+**Squeezed store with `vstur`** — the `vsqz` producer is required because
+`vstur` reads its length from `SQZN`; `init_align` does not define it:
+
+<!-- ptodsl-doc-test: {"mode":"compile_fragment","fixture":"data_movement.grouped_dma_ptrs","symbol":"data_movement_grouped_dma_ptrs_probe","compile":{}} -->
+```python
+mask = pto.pset_b32(pto.MaskPattern.ALL)
+vec0 = pto.vlds(ub_src_f32, pto.const(0))
+compacted = pto.vsqz(vec0, mask)
+align = pto.init_align()
+align = pto.vstur(align, compacted, ub_dst_f32, pto.PostUpdate.ON)
+pto.vstar(align, ub_dst_f32)
+```
+
+**ISA provenance**: `VSTUR Vd, [Sn], AR, SQZN, USTd, #p` stores
+`length = SQZN` (`visa.txt:3176`); only `VSQZ` writes `SQZN`
+(`:5657`, `:5660`); `SQZN` resets to Undefined (`:833`);
+`SPRCLR` / `SPRSTI` / `SPRSTS` are AR-only (`:3275`, `:3294`,
+`:3309`); `VSQZ #st=1` pushes `SQZN` to `VSTUR` (`:5662`) and the
+`VSTUR` / `VSQZ #st=1` counts must match (`:5663`). With an undefined
+`SQZN` the store length, and therefore whether and what it writes, is
+undefined.
 
 ### Distribution enums reference
 
@@ -1129,7 +1178,7 @@ offsets. A partial group or a mixture of shape-derived and full fields raises
 | `unit_flag` | `pto.AccStoreUnitFlagCtrl` or `None` | `CHECK_ONLY` or `CHECK_AND_CLEAR` |
 | `pre_quant` | `tuple[object, str]` or `None` | Optional pre-quantization payload and mode |
 | `pre_relu` | `tuple[str, object | None, object | None]` or `None` | Optional ReLU mode, payload, and clip payload |
-| `layout` | `object` or `None` | `None`, `"nz2nd"`, or a layout tuple such as `("nz2dn", loop0_src_stride)` / `("nz2nz", split)` |
+| `layout` | `object` or `None` | `None`, `"nz2nd"`, `"nz2nz"` (native normal-mode writeback, no channel split), or a layout tuple such as `("nz2dn", loop0_src_stride)` / `("nz2nz", split)` |
 | `loop3` | `tuple[int, int, int]` or `None` | Optional loop-3 group `(count, src_stride, dst_stride)` |
 | `sat` | `pto.SatMode` or `None` | `ON`, `OFF`, or `PRESERVE_NAN` |
 
@@ -1156,7 +1205,7 @@ offsets. A partial group or a mixture of shape-derived and full fields raises
 | `unit_flag` | `pto.AccStoreUnitFlagCtrl` or `None` | `CHECK_ONLY` or `CHECK_AND_CLEAR` |
 | `pre_quant` | `tuple[object, str]` or `None` | Optional pre-quantization payload and mode |
 | `pre_relu` | `tuple[str, object | None, object | None]` or `None` | Optional ReLU mode, payload, and clip payload |
-| `layout` | `object` or `None` | `None`, `"nz2nd"`, or a layout tuple such as `("nz2dn", loop0_src_stride)` / `("nz2nz", split)` |
+| `layout` | `object` or `None` | `None`, `"nz2nd"`, `"nz2nz"` (native normal-mode writeback, no channel split), or a layout tuple such as `("nz2dn", loop0_src_stride)` / `("nz2nz", split)` |
 | `loop3` | `tuple[int, int, int]` or `None` | Optional loop-3 group `(count, src_stride, dst_stride)` |
 | `sat` | `pto.SatMode` or `None` | `ON`, `OFF`, or `PRESERVE_NAN` |
 | `atomic` | `tuple[str, str]` or `None` | Optional GM-only atomic `(type, op)`, e.g. `("f32", "add")` |
@@ -1184,7 +1233,7 @@ offsets. A partial group or a mixture of shape-derived and full fields raises
 | `unit_flag` | `pto.AccStoreUnitFlagCtrl` or `None` | `CHECK_ONLY` or `CHECK_AND_CLEAR` |
 | `pre_quant` | `tuple[object, str]` or `None` | Optional pre-quantization payload and mode |
 | `pre_relu` | `tuple[str, object | None, object | None]` or `None` | Optional ReLU mode, payload, and clip payload |
-| `layout` | `object` or `None` | `None`, `"nz2nd"`, or a layout tuple such as `("nz2dn", loop0_src_stride)` / `("nz2nz", split)` |
+| `layout` | `object` or `None` | `None`, `"nz2nd"`, `"nz2nz"` (native normal-mode writeback, no channel split), or a layout tuple such as `("nz2dn", loop0_src_stride)` / `("nz2nz", split)` |
 | `loop3` | `tuple[int, int, int]` or `None` | Optional loop-3 group `(count, src_stride, dst_stride)` |
 | `sat` | `pto.SatMode` or `None` | `ON`, `OFF`, or `PRESERVE_NAN` |
 
@@ -1252,6 +1301,49 @@ pto.mte_l0c_gm(
 
 ---
 
+#### `pto.mte_l1_l0a_3d(src: PtrType, dst: PtrType, *, fmap_h: int, fmap_w: int, filter_h: int, filter_w: int, channel_size: int, stride_h: int = 1, stride_w: int = 1, dilation_h: int = 1, dilation_w: int = 1, pad_top: int = 0, pad_bottom: int = 0, pad_left: int = 0, pad_right: int = 0, m_start: int = 0, k_start: int = 0, repeat_time: int = 1, repeat_mode: int = 0, repeat_source_stride: int | None = None, dst_stride: int | None = None, dst_m_position: int = 0, transpose: bool = False) -> None`
+
+**Description**: 3D im2col load from an NC1HWC0 image in L1 into the L0A left
+operand buffer (A5 `LOAD L1 TO L0A 3Dv2`). The hardware slides the
+`filter_h x filter_w` window over the virtually padded feature map with the
+given stride/dilation and flattens `channel_size` channels per window
+position, producing the im2col `M x K` matrix consumed by MMAD. PTODSL emits
+the `mte_l1_l0a_3d` wrapper IR whose parameters are SSA operands; the compiler
+expands it to `set_l3d_fmatrix` / `set_padding` / `set_l3d_rpt` /
+`load_l1_to_l0a_3d` (set* first, load last).
+
+**Parameters**:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `src` | `PtrType` (L1) | NC1HWC0 image source pointer |
+| `dst` | `PtrType` (L0A) | im2col destination pointer |
+| `fmap_h`, `fmap_w` | `int` in `1..32767` | Source feature-map height/width (elements) |
+| `filter_h`, `filter_w` | `int` in `1..511` | Convolution kernel height/width |
+| `channel_size` | `int` in `1..65535` | Channel count of one feature map |
+| `stride_h`, `stride_w` | `int` in `1..63` | Window stride (default 1) |
+| `dilation_h`, `dilation_w` | `int` in `1..255` | Window sampling dilation (default 1); camodel measures 0 as 1, but constant 0 is rejected at verification |
+| `pad_top` .. `pad_right` | `int` in `0..255` | Virtual padding on each side (default 0) |
+| `m_start`, `k_start` | `int` in `0..32767` / `0..65535` | Result-matrix start offsets; `k_start` must be 0 (split-K is not supported) (default 0) |
+| `repeat_time` | `int` in `1..255` | Hardware repeat count (default 1) |
+| `repeat_mode` | `int` `0`/`1` | Repeat direction: 0 = M, 1 = K (default 0) |
+| `repeat_source_stride`, `dst_stride` | `int | None` | Optional stride pair; `repeat_source_stride` is in 16-row-block units for M-direction repeat (in c0 blocks for K-direction, `k_step / c0_size`), `dst_stride` in fractal-block units; when both are omitted the compiler derives the hardware defaults from the load geometry |
+| `dst_m_position` | `int` | Destination fractal-block start (default 0) |
+| `transpose` | `bool` | Destination transpose (default False) |
+
+**Returns**: None (side-effect operation).
+
+`repeat_source_stride` and `dst_stride` travel as a pair in the wrapper IR.
+When exactly one of them is supplied and all geometry parameters are
+compile-time constants, PTODSL derives the other from the constant geometry
+and raises `TypeError` for dynamic (SSA) geometry with a half pair — pass both
+explicitly in that case. When both are omitted (constant or dynamic geometry),
+the IR expansion derives the pair from the load geometry automatically; the
+`TypeError` guard exists only because the PTODSL default derivation needs
+compile-time constants to compute them.
+
+---
+
 ### Cube data movement quick reference
 
 | Data Flow | Operation | Src Space | Dst Space |
@@ -1266,6 +1358,7 @@ pto.mte_l0c_gm(
 | L1 → L0B | `mte_l1_l0b` | l1 | l0b |
 | L1 → L0A (MX) | `mte_l1_l0a_mx` | l1 | l0a |
 | L1 → L0B (MX) | `mte_l1_l0b_mx` | l1 | l0b |
+| L1 → L0A (im2col 3D) | `mte_l1_l0a_3d` | l1 | l0a |
 | L1 → Bias table | `mte_l1_bt` | l1 | bt |
 | L1 → Factor buffer | `mte_l1_fb` | l1 | fb |
 | L0C → L1 | `mte_l0c_l1` | l0c | l1 |

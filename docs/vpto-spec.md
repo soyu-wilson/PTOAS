@@ -300,6 +300,16 @@ pto.dsb "ALL"
 
 Without proper barriers, loads may see stale data or stores may be reordered incorrectly.
 
+Automatic vecscope memory-barrier analysis can also prove loop-carried UB
+accesses disjoint. For a runtime upper bound such as `min(n, 64)`, it uses
+a constant iteration-domain envelope when the lower bound and positive step
+are constant. A barrier is omitted only if the address-intersection relation
+is empty over that envelope; a nonempty or unmodelled relation retains the
+conservative dynamic-loop barrier. The envelope does not change the actual
+loop bound. Distinct allocations and invariant disjoint footprints are checked
+before the dynamic-loop fallback.
+
+
 #### Execution Scopes (__VEC_SCOPE__)
 
 `__VEC_SCOPE__` is the IR-level representation of a Vector Function (VF) launch. In the PTO architecture, it defines the hardware interface between the Scalar Unit and the Vector Thread.
@@ -324,9 +334,9 @@ The execution model follows non-blocking fork semantics:
 ```mlir
 pto.vecscope {
   %mask = pto.pset_b32 "PAT_ALL" : !pto.mask<b32>
-  %v = pto.vlds %ub[%lane] : !pto.ptr<f32, ub> -> !pto.vreg<64xf32>
+  %v = pto.vlds %ub[%lane] : !pto.ptr<f32, ub>, index -> !pto.vreg<64xf32>
   %abs = pto.vabs %v, %mask : !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
-  pto.vsts %abs, %ub_out[%lane], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, !pto.mask<b32>
+  pto.vsts %abs, %ub_out[%lane], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, index, !pto.mask<b32>
 }
 ```
 
@@ -336,9 +346,9 @@ pto.vecscope {
 pto.strict_vecscope(%ub, %ub_out, %lane) {
 ^bb0(%in: !pto.ptr<f32, ub>, %out: !pto.ptr<f32, ub>, %iv: index):
   %mask = pto.pset_b32 "PAT_ALL" : !pto.mask<b32>
-  %v = pto.vlds %in[%iv] : !pto.ptr<f32, ub> -> !pto.vreg<64xf32>
+  %v = pto.vlds %in[%iv] : !pto.ptr<f32, ub>, index -> !pto.vreg<64xf32>
   %abs = pto.vabs %v, %mask : !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
-  pto.vsts %abs, %out[%iv], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, !pto.mask<b32>
+  pto.vsts %abs, %out[%iv], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, index, !pto.mask<b32>
 } : (!pto.ptr<f32, ub>, !pto.ptr<f32, ub>, index) -> ()
 ```
 
@@ -370,9 +380,9 @@ pto.wait_flag["PIPE_MTE2", "PIPE_V", "EVENT_ID0"]
 pto.vecscope {
   scf.for %lane = %c0 to %9 step %c64 {
     %mask = pto.pset_b32 "PAT_ALL" : !pto.mask<b32>
-    %v = pto.vlds %2[%lane] : !pto.ptr<f32, ub> -> !pto.vreg<64xf32>
+    %v = pto.vlds %2[%lane] : !pto.ptr<f32, ub>, index -> !pto.vreg<64xf32>
     %abs = pto.vabs %v, %mask : !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
-    pto.vsts %abs, %8[%lane], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, !pto.mask<b32>
+    pto.vsts %abs, %8[%lane], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, index, !pto.mask<b32>
   }
 }
 
@@ -389,9 +399,9 @@ pto.mte_ub_gm %8, %14, %c128_i64
 pto.strict_vecscope(%ub_in, %ub_out, %lane, %remaining) {
 ^bb0(%in: !pto.ptr<f32, ub>, %out: !pto.ptr<f32, ub>, %iv: index, %rem: i32):
   %mask, %next_remaining = pto.plt_b32 %rem : i32 -> !pto.mask<b32>, i32
-  %v = pto.vlds %in[%iv] : !pto.ptr<f32, ub> -> !pto.vreg<64xf32>
+  %v = pto.vlds %in[%iv] : !pto.ptr<f32, ub>, index -> !pto.vreg<64xf32>
   %abs = pto.vabs %v, %mask : !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
-  pto.vsts %abs, %out[%iv], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, !pto.mask<b32>
+  pto.vsts %abs, %out[%iv], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, index, !pto.mask<b32>
 } : (!pto.ptr<f32, ub>, !pto.ptr<f32, ub>, index, i32) -> ()
 ```
 
@@ -742,8 +752,8 @@ At the PTO micro Instruction level, these runtime-query ops are pure scalar prod
 %block_len = pto.constant 2048 : index
 %base = pto.index_cast %block signed : i64 -> index
 %offset = pto.muli %base, %block_len : index
-%block_in = pto.addptr %gm_in, %offset : !pto.ptr<f32, gm> -> !pto.ptr<f32, gm>
-%block_out = pto.addptr %gm_out, %offset : !pto.ptr<f32, gm> -> !pto.ptr<f32, gm>
+%block_in = pto.addptr %gm_in, %offset : !pto.ptr<f32, gm>, index -> !pto.ptr<f32, gm>
+%block_out = pto.addptr %gm_out, %offset : !pto.ptr<f32, gm>, index -> !pto.ptr<f32, gm>
 ```
 
 In this pattern, all blocks execute the same kernel body, but each block sees a different `%block` value and therefore computes a different GM window.
@@ -845,7 +855,7 @@ module attributes {pto.target_arch = "a5", pto.kernel_kind = #pto.kernel_kind<ve
     %lane_base = arith.muli %ty, %c32_i32 : i32
     %tid = arith.addi %lane_base, %tx : i32
     %tid_idx = arith.index_castui %tid : i32 to index
-    pto.store %xyz, %dst[%tid_idx] : !pto.ptr<i32, ub>, i32
+    pto.store %xyz, %dst[%tid_idx] : !pto.ptr<i32, ub>, index, i32
     return
   }
 }
@@ -929,7 +939,7 @@ Typical pointer construction and pointer arithmetic follow the same `!pto.ptr<..
 
 ```mlir
 %0 = pto.castptr %c0 : i64 -> !pto.ptr<f32, ub>
-%1 = pto.addptr %0, %c1024 : !pto.ptr<f32, ub> -> !pto.ptr<f32, ub>
+%1 = pto.addptr %0, %c1024 : !pto.ptr<f32, ub>, index -> !pto.ptr<f32, ub>
 ```
 
 ### `!pto.ptr<T, space>`
@@ -956,7 +966,7 @@ The complete contracts for `pto.castptr`, `pto.addptr`, `pto.load`, and
 
 #### `pto.load`
 
-- **syntax:** `%value = pto.load %ptr[%offset] : !pto.ptr<T, space> -> T`
+- **syntax:** `%value = pto.load %ptr[%offset] : !pto.ptr<T, space>, index -> T`
 - **semantics:** Load one scalar element from a VPTO pointer-like operand.
 
 ```c
@@ -966,7 +976,7 @@ value = ptr[offset];
 - **inputs:**
   `%ptr` is a typed PTO pointer `!pto.ptr<T, space>` or a memref operand that
   will be normalized to a PTO pointer before LLVM emission. `%offset` is an
-  `index` displacement counted in elements.
+  element displacement (`index`, `i32` or `i64`) counted in elements.
 - **outputs:**
   `%value` is the loaded scalar or contiguous packed element.
 - **constraints and limitations:**
@@ -975,7 +985,7 @@ value = ptr[offset];
 
 #### `pto.store`
 
-- **syntax:** `pto.store %value, %ptr[%offset] : !pto.ptr<T, space>, T`
+- **syntax:** `pto.store %value, %ptr[%offset] : !pto.ptr<T, space>, index, T`
 - **semantics:** Store one scalar element to a VPTO pointer-like operand.
 
 ```c
@@ -985,8 +995,8 @@ ptr[offset] = value;
 - **inputs:**
   `%value` is the scalar value to store. `%ptr` is a typed PTO pointer
   `!pto.ptr<T, space>` or a memref operand that will be normalized to a PTO
-  pointer before LLVM emission. `%offset` is an `index` displacement counted in
-  elements.
+  pointer before LLVM emission. `%offset` is an element displacement (`index`,
+  `i32` or `i64`) counted in elements.
 - **constraints and limitations:**
   The stored value type MUST match the element type of `%ptr`. This is the
   ordinary typed memory op for PTO-pointer access in either AICore or SIMT
@@ -1007,15 +1017,15 @@ UB vector loads/stores:
 
 ```mlir
 %0 = pto.castptr %c0 : i64 -> !pto.ptr<f32, ub>
-%1 = pto.addptr %0, %c1024 : !pto.ptr<f32, ub> -> !pto.ptr<f32, ub>
+%1 = pto.addptr %0, %c1024 : !pto.ptr<f32, ub>, index -> !pto.ptr<f32, ub>
 pto.vecscope {
   %16 = scf.for %arg3 = %c0 to %11 step %c64 iter_args(%arg4 = %12) -> (i32) {
     %mask, %scalar_out = pto.plt_b32 %arg4 : i32 -> !pto.mask<b32>, i32
-    %s = pto.load %1[%c4] : !pto.ptr<f32, ub> -> f32
-    pto.store %s, %1[%c8] : !pto.ptr<f32, ub>, f32
-    %17 = pto.vlds %1[%arg3] : !pto.ptr<f32, ub> -> !pto.vreg<64xf32>
+    %s = pto.load %1[%c4] : !pto.ptr<f32, ub>, index -> f32
+    pto.store %s, %1[%c8] : !pto.ptr<f32, ub>, index, f32
+    %17 = pto.vlds %1[%arg3] : !pto.ptr<f32, ub>, index -> !pto.vreg<64xf32>
     %18 = pto.vabs %17, %mask : !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
-    pto.vsts %18, %10[%arg3], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, !pto.mask<b32>
+    pto.vsts %18, %10[%arg3], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, index, !pto.mask<b32>
     scf.yield %scalar_out : i32
   }
 }
@@ -1137,15 +1147,15 @@ All PTO micro Instruction operations follow standard MLIR syntax. The common pat
 **Load (memory to register):**
 
 ```mlir
-%result = pto.vlds %source[%offset] {dist = "DIST"} : !pto.ptr<T, ub> -> !pto.vreg<NxT>
-%result, %updated_base = pto.vlds %source[%offset] {dist = "DIST"} : !pto.ptr<T, ub> -> !pto.vreg<NxT>, !pto.ptr<T, ub>
+%result = pto.vlds %source[%offset] {dist = "DIST"} : !pto.ptr<T, ub>, index -> !pto.vreg<NxT>
+%result, %updated_base = pto.vlds %source[%offset] {dist = "DIST"} : !pto.ptr<T, ub>, index -> !pto.vreg<NxT>, !pto.ptr<T, ub>
 ```
 
 **Store (register to memory):**
 
 ```mlir
-pto.vsts %value, %destination[%offset] {dist = "DIST"} : !pto.vreg<NxT>, !pto.ptr<T, ub>
-%updated_base = pto.vsts %value, %destination[%offset] {dist = "DIST"} : !pto.vreg<NxT>, !pto.ptr<T, ub> -> !pto.ptr<T, ub>
+pto.vsts %value, %destination[%offset], %mask {dist = "DIST"} : !pto.vreg<NxT>, !pto.ptr<T, ub>, index, !pto.mask<G>
+%updated_base = pto.vsts %value, %destination[%offset], %mask {dist = "DIST"} : !pto.vreg<NxT>, !pto.ptr<T, ub>, index, !pto.mask<G> -> !pto.ptr<T, ub>
 ```
 
 **Dual Load (one load, two results — deinterleave):**
@@ -1191,7 +1201,7 @@ pto.wait_flag["PIPE_MTE2", "PIPE_V", "EVENT_ID0"]
 
 ```mlir
 %ptr = pto.castptr %addr : i64 -> !pto.ptr<T, SPACE>
-%ptr2 = pto.addptr %ptr, %offset : !pto.ptr<T, SPACE> -> !pto.ptr<T, SPACE>
+%ptr2 = pto.addptr %ptr, %offset : !pto.ptr<T, SPACE>, index -> !pto.ptr<T, SPACE>
 ```
 
 ### Scalar and Shared Control-Flow Syntax Patterns
@@ -1370,7 +1380,7 @@ the linked files.
 | 13 | [DSA/SFU Ops](isa/micro-isa/13-dsa-sfu-ops.md) | Specialized ops, index generation, and sorting helpers | 11 | `pto.vlrelu`, `pto.vprelu`, `pto.vexpdif`, `pto.vaxpy`, `pto.vmulscvt`, `pto.vmull`, `pto.vmula`, `pto.vci`, `pto.vbitsort`, `pto.vmrgsort4`, `pto.get_vms4_sr` |
 | 14 | [Generic Scalar and Builtin Vector Operations](isa/micro-isa/14-generic-scalar-ops.md) | Uniform common PTO value operations | ~48 | `pto.constant`, arithmetic with semantic attributes, extended integer arithmetic, explicit `pto.*div*`/`pto.*rem*`, shifts, comparison, bitwise ops, integer extrema, both floating extrema contracts, ordinary and scaling conversions, selection, and common floating math |
 | 15 | [SCF (Shared MLIR Dialect)](isa/micro-isa/15-shared-scf.md) | Structured loops, branches, and loop-carried state around PTO regions | 5 | `scf.for`, `scf.if`, `scf.while`, `scf.condition`, `scf.yield` |
-| 16 | [Cube Matrix Multiply](isa/micro-isa/16-cube-matmul.md) | GM↔L1 (`l1`/cbuf) staging, L1 raw fill and L1 (`l1`)↔UB/BT/FB side moves, L1→L0A/L0B loads, L0C (`l0c`) matmul, and FIXPIPE MTE writeback | 20 | `pto.mte_gm_l1`, `pto.raw_fill_l1`, `pto.mte_l1_ub`, `pto.mte_gm_l1_frac`, `pto.mte_l1_bt`, `pto.mte_l1_fb`, `pto.mte_l1_l0a`, `pto.mte_l1_l0b`, `pto.mte_l1_l0a_mx`, `pto.mte_l1_l0b_mx`, `pto.mad`, `pto.mad_acc`, `pto.mad_bias`, `pto.mad_mx`, `pto.mad_mx_acc`, `pto.mad_mx_bias`, `pto.mte_l0c_l1`, `pto.mte_l0c_gm`, `pto.mte_l0c_ub` |
+| 16 | [Cube Matrix Multiply](isa/micro-isa/16-cube-matmul.md) | GM↔L1 (`l1`/cbuf) staging, L1 raw fill and L1 (`l1`)↔UB/BT/FB side moves, L1→L0A/L0B loads, L0C (`l0c`) matmul, and FIXPIPE MTE writeback | 20 | `pto.mte_gm_l1`, `pto.raw_fill_l1`, `pto.mte_l1_ub`, `pto.mte_gm_l1_frac`, `pto.mte_l1_bt`, `pto.mte_l1_fb`, `pto.mte_l1_l0a`, `pto.mte_l1_l0b`, `pto.mte_l1_l0a_mx`, `pto.mte_l1_l0b_mx`, `pto.mte_l1_l0a_3d`, `pto.mad`, `pto.mad_acc`, `pto.mad_bias`, `pto.mad_mx`, `pto.mad_mx_acc`, `pto.mad_mx_bias`, `pto.mte_l0c_l1`, `pto.mte_l0c_gm`, `pto.mte_l0c_ub` |
 | 17 | [SIMT Ops](isa/micro-isa/17-simt.md) | SIMT launch, thread/lane queries, vote/shuffle/redux, cache-controlled GM access, atomics, target-specific scalar forms, conversion, synchronization, and state preservation | ~63 | `pto.store_vfsimt_info`, `pto.simt_launch`, `pto.get_tid_x`, `pto.get_laneid`, `pto.vote_*`, `pto.shuffle_*`, `pto.redux_*`, `pto.ldg`, `pto.stg`, `pto.atomic_*`, SIMT-controlled `pto.cast` conversions, `pto.syncthreads`, `pto.keep`, `pto.resume`, etc. |
 | 18 | [Special Scalar Operations](isa/micro-isa/18-special-scalar.md) | PTO scalar runtime queries, typed pointer/address calculation, scalar-pipeline memory, and AICore GM L1-bypass access | 11 | `pto.get_block_idx`, `pto.get_subblock_idx`, `pto.get_block_num`, `pto.get_subblock_num`, `pto.get_l2_cache_offset`, `pto.castptr`, `pto.addptr`, `pto.load`, `pto.store`, `pto.ld_dev`, `pto.st_dev` |
 | 19 | [Async Comm](isa/micro-isa/19-async-comm.md) | Async GM↔GM SDMA copy; session filled from a host template | 2 | `pto.session_init`, `pto.sdma_gm_gm` |
@@ -1391,7 +1401,7 @@ the linked files.
 | L1→UB | 16 | `pto.mte_l1_ub` |
 | L1→BT | 16 | `pto.mte_l1_bt` |
 | L1→FB | 16 | `pto.mte_l1_fb` |
-| L1→L0A / L1→L0B | 16 | `pto.mte_l1_l0a`, `pto.mte_l1_l0b`, `pto.mte_l1_l0a_mx`, `pto.mte_l1_l0b_mx` |
+| L1→L0A / L1→L0B | 16 | `pto.mte_l1_l0a`, `pto.mte_l1_l0b`, `pto.mte_l1_l0a_mx`, `pto.mte_l1_l0b_mx`, `pto.mte_l1_l0a_3d` |
 | L0C→L1 / GM / UB (FIXPIPE MTE) | 16 | `pto.mte_l0c_l1`, `pto.mte_l0c_gm`, `pto.mte_l0c_ub` |
 | Contiguous Load | 3 | `pto.vlds` with `NORM` dist |
 | Broadcast Load | 3 | `pto.vlds` with `BRC` family dist |
@@ -1466,6 +1476,7 @@ Group 17, while shared structured-control semantics remain in Group 15.
 - `pto.mte_l1_ub`
 - `pto.mte_l1_l0a`
 - `pto.mte_l1_l0b`
+- `pto.mte_l1_l0a_3d`
 - `pto.mte_l1_l0a_mx`
 - `pto.mte_l1_l0b_mx`
 - `pto.mad`
@@ -1501,16 +1512,16 @@ Group 17, while shared structured-control semantics remain in Group 15.
 ```mlir
 // 1. Find max
 %max_vec = pto.vcmax %logits, %mask : !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
-pto.vsts %max_vec, %ub_tmp[%c0], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, !pto.mask<b32>
-%max_bc = pto.vlds %ub_tmp[%c0] {dist = "BRC_B32"} : !pto.ptr<f32, ub> -> !pto.vreg<64xf32>
+pto.vsts %max_vec, %ub_tmp[%c0], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, index, !pto.mask<b32>
+%max_bc = pto.vlds %ub_tmp[%c0] {dist = "BRC_B32"} : !pto.ptr<f32, ub>, index -> !pto.vreg<64xf32>
 
 // 2. exp(x - max) using fused op
 %exp = pto.vexpdif %logits, %max_bc, %mask, "ODD" : !pto.vreg<64xf32>, !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
 
 // 3. Sum
 %sum = pto.vcadd %exp, %mask : !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>
-pto.vsts %sum, %ub_tmp[%c0], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, !pto.mask<b32>
-%sum_bc = pto.vlds %ub_tmp[%c0] {dist = "BRC_B32"} : !pto.ptr<f32, ub> -> !pto.vreg<64xf32>
+pto.vsts %sum, %ub_tmp[%c0], %mask : !pto.vreg<64xf32>, !pto.ptr<f32, ub>, index, !pto.mask<b32>
+%sum_bc = pto.vlds %ub_tmp[%c0] {dist = "BRC_B32"} : !pto.ptr<f32, ub>, index -> !pto.vreg<64xf32>
 
 // 4. Divide
 %softmax = pto.vdiv %exp, %sum_bc, %mask : !pto.vreg<64xf32>, !pto.vreg<64xf32>, !pto.mask<b32> -> !pto.vreg<64xf32>

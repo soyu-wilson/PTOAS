@@ -16,6 +16,7 @@ add_mlir_dialect_library(PTOIR
   ENABLE_AGGREGATION
 
   PTO.cpp
+  TileProvenance.cpp
   VPTOBridgeRegistry.cpp
   VPTOBridgeOps.cpp
   VPTO.cpp
@@ -317,3 +318,5 @@ target_include_directories(PTOIR INTERFACE
 target_include_directories(PTOIR PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
 )
+
+add_subdirectory(Linx)

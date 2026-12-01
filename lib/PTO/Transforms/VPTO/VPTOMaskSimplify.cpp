@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 
+#include "PTO/Support/CodeConstants.h"
 #include "PTO/IR/PTO.h"
 #include "PTO/Transforms/Passes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -53,13 +54,13 @@ static int64_t getMaskLaneCount(Type type)
         return 0;
     }
     if (maskType.isB8()) {
-        return 256;
+        return mlir::pto::kValue256;
     }
     if (maskType.isB16()) {
-        return 128;
+        return mlir::pto::kValue128;
     }
     if (maskType.isB32()) {
-        return 64;
+        return mlir::pto::kValue64;
     }
     return 0;
 }
@@ -118,14 +119,14 @@ static bool isSupportedPrefixLanes(int64_t lanes)
 {
     switch (lanes) {
         case 1:
-        case 2:
-        case 3:
-        case 4:
-        case 8:
-        case 16:
-        case 32:
-        case 64:
-        case 128:
+        case mlir::pto::kValue2:
+        case mlir::pto::kValue3:
+        case mlir::pto::kValue4:
+        case mlir::pto::kValue8:
+        case mlir::pto::kValue16:
+        case mlir::pto::kValue32:
+        case mlir::pto::kValue64:
+        case mlir::pto::kValue128:
             return true;
         default:
             return false;
@@ -274,6 +275,37 @@ struct SimplifyPandAllTrueOperand : OpRewritePattern<PandOp> {
         }
         if (isAllTrueMask(op.getSrc1()) && canReplaceWith(op.getSrc0(), op.getResult())) {
             rewriter.replaceOp(op, op.getSrc0());
+            return success();
+        }
+        return failure();
+    }
+};
+
+// (a XOR b) AND m can use PXOR's governing predicate directly. Keep
+// both original governing masks unless they are known identities.
+struct FuseXorAndPredicate : OpRewritePattern<PandOp> {
+    using OpRewritePattern<PandOp>::OpRewritePattern;
+
+    LogicalResult matchAndRewrite(PandOp op, PatternRewriter& rewriter) const override
+    {
+        // Predicate ops accept mixed granularities. Do not move a predicate
+        // across either op unless every operand and result has one mask type.
+        Type maskType = op.getResult().getType();
+        if (op.getSrc0().getType() != maskType || op.getSrc1().getType() != maskType ||
+            op.getMask().getType() != maskType || !isAllTrueMask(op.getMask())) {
+            return failure();
+        }
+        for (unsigned side = 0; side < kValue2; ++side) {
+            Value value = side == 0 ? op.getSrc0() : op.getSrc1();
+            Value predicate = side == 0 ? op.getSrc1() : op.getSrc0();
+            auto xorOp = value.getDefiningOp<PxorOp>();
+            if (!xorOp || !xorOp.getResult().hasOneUse() || xorOp.getResult().getType() != maskType ||
+                xorOp.getSrc0().getType() != maskType || xorOp.getSrc1().getType() != maskType ||
+                xorOp.getMask().getType() != maskType || !isAllTrueMask(xorOp.getMask())) {
+                continue;
+            }
+            rewriter.replaceOpWithNewOp<PxorOp>(
+                op, op.getResult().getType(), xorOp.getSrc0(), xorOp.getSrc1(), predicate);
             return success();
         }
         return failure();
@@ -440,7 +472,7 @@ struct VPTOMaskSimplifyPass : public pto::impl::VPTOMaskSimplifyBase<VPTOMaskSim
         patterns.add<
             SimplifyVselAllTrueMask, SimplifyAllFalseGoverningMask<PandOp>, SimplifyAllFalseGoverningMask<PorOp>,
             SimplifyAllFalseGoverningMask<PxorOp>, SimplifyAllFalseGoverningMask<PnotOp>, SimplifyPandAllFalseOperand,
-            SimplifyStaticPrefixAnd, SimplifyStaticPrefixOr, SimplifyPandAllTrueOperand, SimplifyPorAllTrueOperand,
+            FuseXorAndPredicate, SimplifyStaticPrefixAnd, SimplifyStaticPrefixOr, SimplifyPandAllTrueOperand, SimplifyPorAllTrueOperand,
             SimplifyPnotAllTrueInput, SimplifyPnotAllFalseInput, SimplifyIdempotentPredicate<PandOp>,
             SimplifyIdempotentPredicate<PorOp>, SimplifyPxorSameOperand, SimplifyAllTruePredicateReorder<PintlvB8Op>,
             SimplifyAllTruePredicateReorder<PintlvB16Op>, SimplifyAllTruePredicateReorder<PintlvB32Op>,

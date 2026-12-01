@@ -9,6 +9,7 @@
 //===- PTOToEmitCCommon.cpp - shared helper definitions ---------===//
 //===----------------------------------------------------------------------===//
 
+#include "PTO/Support/CodeConstants.h"
 #include "PTOToEmitCEmitters.h"
 
 using namespace mlir;
@@ -213,8 +214,13 @@ FailureOr<Value> buildAsyncScratchTileValue(
 
   Type elemTy = memTy.getElementType();
   pto::BLayout blayout = getTileBufBLayoutValue(configAttr);
-  int64_t templateRows = renderTileTemplateDim(rows, elemTy, blayout, 0);
-  int64_t templateCols = renderTileTemplateDim(cols, elemTy, blayout, 1);
+  // This helper always materializes a Vec tile, even when the source memref
+  // has no explicit address-space attribute.
+  constexpr bool scalePackedFp4Dim = true;
+  int64_t templateRows = renderTileTemplateDim(rows, elemTy, blayout, 0,
+                                               scalePackedFp4Dim);
+  int64_t templateCols = renderTileTemplateDim(cols, elemTy, blayout, 1,
+                                               scalePackedFp4Dim);
   std::string elemTypeStr = getEmitCScalarTypeToken(elemTy);
   std::string tileTypeStr =
       "Tile<TileType::Vec, " + elemTypeStr + ", " +
@@ -650,13 +656,13 @@ void emitConvTileConfigInitCall(ConversionPatternRewriter &rewriter,
                                 pto::ConvTileConfigAttr cfg) {
   auto *ctx = rewriter.getContext();
 
-  SmallVector<Attribute, 24> args;
+  SmallVector<Attribute, mlir::pto::kValue24> args;
   args.push_back(IntegerAttr::get(IndexType::get(ctx), 0));
 
-  auto appendI32 = [&](IntegerAttr attr) {
+  auto appendI32 = [&args, &rewriter](IntegerAttr attr) {
     args.push_back(IntegerAttr::get(rewriter.getI32Type(), attr.getInt()));
   };
-  auto appendPad = [&](int64_t value) {
+  auto appendPad = [&args, &rewriter](int64_t value) {
     args.push_back(IntegerAttr::get(rewriter.getI32Type(), value));
   };
 
@@ -711,7 +717,7 @@ ArrayAttr getFmatrixModeTemplateArgs(
     return ArrayAttr{};
   }
   auto *ctx = rewriter.getContext();
-  SmallVector<Attribute, 3> args;
+  SmallVector<Attribute, mlir::pto::kValue3> args;
   for (const std::string &tileType : precedingTileTypes) {
     args.push_back(emitc::OpaqueAttr::get(ctx, tileType));
   }
@@ -965,8 +971,11 @@ std::optional<std::string> getEmitCTileTypeString(pto::TileBufType type) {
   int64_t rows = shape[0];
   int64_t cols = shape[1];
 
-  auto render = [elemTy, blayout](int64_t dim, int dimIdx) {
-    return renderTileTemplateDim(dim, elemTy, blayout, dimIdx);
+  const bool scalePackedFp4Dim =
+      shouldScalePackedFp4TileDimensions(type.getMemorySpace());
+  auto render = [elemTy, blayout, scalePackedFp4Dim](int64_t dim, int dimIdx) {
+    return renderTileTemplateDim(dim, elemTy, blayout, dimIdx,
+                                 scalePackedFp4Dim);
   };
 
   std::string vrowTok =
@@ -1009,8 +1018,9 @@ std::optional<std::string> getEmitCTileTypeString(pto::TileBufType type) {
 std::optional<std::string> getEmitCConvTileBufTypeString(pto::ConvTileBufType type)
 {
     auto shape = type.getShape();
-    if (shape.empty() || shape.size() > 6)
+    if (shape.empty() || shape.size() > mlir::pto::kValue6) {
         return std::nullopt;
+    }
 
     Type elemTy = type.getElementType();
     auto layoutAttr = dyn_cast_or_null<pto::ConvLayoutAttr>(type.getLayout());
@@ -1166,18 +1176,18 @@ std::optional<mlir::pto::ConvLayout> getConvLayoutFromViewType(Type type) {
   return std::nullopt;
 }
 
-std::optional<mlir::pto::ConvLayout> resolveConvLayoutForGlobalTensor(Value v) {
-  v = peelUnrealized(v);
-  while (v) {
-    if (auto convLayout = getConvLayoutFromViewType(v.getType())) {
+std::optional<mlir::pto::ConvLayout> resolveConvLayoutForGlobalTensor(Value basePtr) {
+  basePtr = peelUnrealized(basePtr);
+  while (basePtr) {
+    if (auto convLayout = getConvLayoutFromViewType(basePtr.getType())) {
       return convLayout;
     }
-    Operation *def = v.getDefiningOp();
+    Operation *def = basePtr.getDefiningOp();
     if (!def) {
       break;
     }
     if (auto partition = dyn_cast<pto::PartitionViewOp>(def)) {
-      v = peelUnrealized(partition.getSource());
+      basePtr = peelUnrealized(partition.getSource());
       continue;
     }
     break;
@@ -1200,22 +1210,49 @@ std::optional<mlir::pto::Layout> getLayoutAttrFromViewType(Type type) {
 }
 
 emitc::OpaqueType getRuntimeGlobalTensorOpaqueType(
-    MLIRContext *ctx, Type elemTy, ArrayRef<int64_t> shape,
-    StringRef layoutEnum) {
-  SmallVector<int64_t> shape5D(kGlobalTensorRank, 1);
-  SmallVector<int64_t> stride5D(kGlobalTensorRank, -1);
-  int64_t shift = kGlobalTensorRank - static_cast<int64_t>(shape.size());
-  for (auto [index, dim] : llvm::enumerate(shape))
-    shape5D[shift + static_cast<int64_t>(index)] =
-        ShapedType::isDynamic(dim) ? -1 : dim;
+    MLIRContext* ctx, Type elemTy, ArrayRef<int64_t> shape, StringRef layoutEnum)
+{
+    bool isRank2Shape = shape.size() == 2;
+    bool hasMxLayout = layoutEnum.starts_with("pto::Layout::MX_");
+    if (isRank2Shape && hasMxLayout) {
+        std::string elemTypeStr = getElemTypeStringForGT(elemTy);
+        std::string dims = elemTypeStr + ", -1, -1, " + layoutEnum.str();
+        std::string strideType = getRuntimeMxStrideType(elemTy, layoutEnum);
+        if (!strideType.empty()) {
+            return emitc::OpaqueType::get(
+                ctx, "GlobalTensor<" + elemTypeStr + ", TileShape2D<" + dims + ">, " + strideType + ", " +
+                         layoutEnum.str() + ">");
+        }
+    }
 
-  std::string elemTypeStr = getElemTypeStringForGT(elemTy);
-  std::string shapeType = "pto::Shape<" + joinIntTemplateParams(shape5D) + ">";
-  std::string strideType =
-      "pto::Stride<" + joinIntTemplateParams(stride5D) + ">";
-  return emitc::OpaqueType::get(
-      ctx, "GlobalTensor<" + elemTypeStr + ", " + shapeType + ", " +
-               strideType + ", " + layoutEnum.str() + ">");
+    SmallVector<int64_t> shape5D(kGlobalTensorRank, 1);
+    SmallVector<int64_t> stride5D(kGlobalTensorRank, -1);
+    int64_t shift = kGlobalTensorRank - static_cast<int64_t>(shape.size());
+    for (auto [index, dim] : llvm::enumerate(shape)) {
+        shape5D[shift + static_cast<int64_t>(index)] = ShapedType::isDynamic(dim) ? -1 : dim;
+    }
+
+    std::string elemTypeStr = getElemTypeStringForGT(elemTy);
+    std::string shapeType = "pto::Shape<" + joinIntTemplateParams(shape5D) + ">";
+    std::string strideType = "pto::Stride<" + joinIntTemplateParams(stride5D) + ">";
+    return emitc::OpaqueType::get(
+        ctx, "GlobalTensor<" + elemTypeStr + ", " + shapeType + ", " + strideType + ", " + layoutEnum.str() + ">");
+}
+
+std::string getRuntimeMxStrideType(Type elemTy, StringRef layoutEnum)
+{
+    bool hasExplicitMxStride = layoutEnum.ends_with("MX_A_ND") || layoutEnum.ends_with("MX_A_DN") ||
+                               layoutEnum.ends_with("MX_B_ND") || layoutEnum.ends_with("MX_B_DN");
+    if (hasExplicitMxStride) {
+        return "pto::Stride<-1, -1, -1, 2, 1>";
+    }
+    bool hasBaseMxShape = layoutEnum.ends_with("MX_A_ZZ") || layoutEnum.ends_with("MX_B_NN");
+    if (hasBaseMxShape) {
+        std::string elemTypeStr = getElemTypeStringForGT(elemTy);
+        std::string dims = elemTypeStr + ", -1, -1, " + layoutEnum.str();
+        return "BaseShape2D<" + dims + ">";
+    }
+    return {};
 }
 
 emitc::OpaqueType getSignedIntOpaqueType(MLIRContext *ctx,
@@ -1244,48 +1281,6 @@ Value getSourceEmitCVariable(Value value) {
   if (value.getDefiningOp<emitc::VariableOp>())
     return value;
   return {};
-}
-
-std::optional<SpecialGlobalTensorTypeSpec>
-getSpecialGlobalTensorTypeSpecForLayout(std::optional<mlir::pto::Layout> layout,
-                                        ArrayRef<int64_t> shape, Type elemTy) {
-  if (!layout || !isF8E8M0ElemType(elemTy) || shape.size() != kTileRank) {
-    return std::nullopt;
-  }
-
-  auto alignUp = [](int64_t value, int64_t align) -> int64_t {
-    if (value < 0 || align == 0)
-      return value;
-    return ((value + align - 1) / align) * align;
-  };
-
-  std::string elemTypeStr = getEmitCScalarTypeToken(elemTy);
-  switch (*layout) {
-  case mlir::pto::Layout::MX_A_ZZ: {
-    int64_t rows = alignUp(shape[0], mlir::pto::kValue16);
-    int64_t cols = alignUp(shape[1], mlir::pto::kValue2);
-    return SpecialGlobalTensorTypeSpec{
-        "TileShape2D<" + elemTypeStr + ", " + std::to_string(rows) + ", " +
-            std::to_string(cols) + ", pto::Layout::MX_A_ZZ>",
-        "BaseShape2D<" + elemTypeStr + ", " + std::to_string(rows) + ", " +
-            std::to_string(cols) + ", pto::Layout::MX_A_ZZ>",
-        "pto::Layout::MX_A_ZZ",
-    };
-  }
-  case mlir::pto::Layout::MX_B_NN: {
-    int64_t rows = alignUp(shape[0], mlir::pto::kValue2);
-    int64_t cols = alignUp(shape[1], mlir::pto::kValue16);
-    return SpecialGlobalTensorTypeSpec{
-        "TileShape2D<" + elemTypeStr + ", " + std::to_string(rows) + ", " +
-            std::to_string(cols) + ", pto::Layout::MX_B_NN>",
-        "BaseShape2D<" + elemTypeStr + ", " + std::to_string(rows) + ", " +
-            std::to_string(cols) + ", pto::Layout::MX_B_NN>",
-        "pto::Layout::MX_B_NN",
-    };
-  }
-  default:
-    return std::nullopt;
-  }
 }
 
 std::optional<SpecialGlobalTensorTypeSpec>
@@ -1614,22 +1609,30 @@ std::string joinIntTemplateParams(ArrayRef<int64_t> values) {
   return result;
 }
 
-std::string layoutToEmitCString(mlir::pto::Layout layout) {
-  switch (layout) {
-  case mlir::pto::Layout::ND:
+std::string layoutToEmitCString(mlir::pto::Layout layout)
+{
+    switch (layout) {
+        case mlir::pto::Layout::ND:
+            return "pto::Layout::ND";
+        case mlir::pto::Layout::DN:
+            return "pto::Layout::DN";
+        case mlir::pto::Layout::NZ:
+            return "pto::Layout::NZ";
+        case mlir::pto::Layout::MX_A_ZZ:
+            return "pto::Layout::MX_A_ZZ";
+        case mlir::pto::Layout::MX_B_NN:
+            return "pto::Layout::MX_B_NN";
+        case mlir::pto::Layout::MX_A_ND:
+            return "pto::Layout::MX_A_ND";
+        case mlir::pto::Layout::MX_A_DN:
+            return "pto::Layout::MX_A_DN";
+        case mlir::pto::Layout::MX_B_ND:
+            return "pto::Layout::MX_B_ND";
+        case mlir::pto::Layout::MX_B_DN:
+            return "pto::Layout::MX_B_DN";
+    }
     return "pto::Layout::ND";
-  case mlir::pto::Layout::DN:
-    return "pto::Layout::DN";
-  case mlir::pto::Layout::NZ:
-    return "pto::Layout::NZ";
-  case mlir::pto::Layout::MX_A_ZZ:
-    return "pto::Layout::MX_A_ZZ";
-  case mlir::pto::Layout::MX_B_NN:
-    return "pto::Layout::MX_B_NN";
-  }
-  return "pto::Layout::ND";
 }
-
 
 Value loadEmitCVariableIfNeeded(const OpBuilder& builder, Location loc, Value value)
 {
@@ -1936,16 +1939,24 @@ std::string renderStructFieldDecl(Type fieldTy,
 }
 
 int64_t renderTileTemplateDim(int64_t rawDim, Type elemTy,
-                                     pto::BLayout blayout, int dimIdx) {
+                              pto::BLayout blayout, int dimIdx,
+                              bool scalePackedFp4Dim) {
   if (dimIdx < 0 || dimIdx >= kTileRank) {
     return rawDim;
   }
-  if (rawDim == ShapedType::kDynamic)
+  if (rawDim == ShapedType::kDynamic) {
     return rawDim;
-  if (!pto::isPTOFloat4PackedType(elemTy))
+  }
+  if (!scalePackedFp4Dim || !pto::isPTOFloat4PackedType(elemTy)) {
     return rawDim;
+  }
   int packedDim = blayout == pto::BLayout::ColMajor ? 0 : 1;
   return dimIdx == packedDim ? rawDim * kFp4PackFactor : rawDim;
+}
+
+bool shouldScalePackedFp4TileDimensions(Attribute memorySpace) {
+  auto asAttr = dyn_cast_or_null<pto::AddressSpaceAttr>(memorySpace);
+  return asAttr && asAttr.getAddressSpace() == pto::AddressSpace::VEC;
 }
 
 FailureOr<TileBufType> resolveFixpipeConsumerTileType(Value pipeHandle) {

@@ -103,17 +103,28 @@ LogicalResult pto::TColMaxOp::verify() {
 }
 
 static LogicalResult verifyTColArgReductionOp(Operation *op, Type srcTy,
-                                              Value tmp, Type dstTy) {
+                                              Value tmp, Type dstIdxTy,
+                                              Type dstValTy,
+                                              bool indexOnly) {
   if (!tmp)
-    return verifyTColArgReductionNoTmp(op, srcTy, dstTy);
-  auto verifyA2A3 = [op, srcTy, tmp, dstTy]() { return verifyTColArgReductionOpA2A3(op, srcTy, tmp.getType(), dstTy); };
-  auto verifyA5 = [op, srcTy, tmp, dstTy]() { return verifyTColArgReductionOpA5(op, srcTy, tmp.getType(), dstTy); };
+    return verifyTColArgReductionNoTmp(op, srcTy, dstIdxTy, dstValTy,
+                                       indexOnly);
+  auto verifyA2A3 = [op, srcTy, tmp, dstIdxTy, dstValTy, indexOnly]() {
+    return verifyTColArgReductionOpA2A3(op, srcTy, tmp.getType(), dstIdxTy,
+                                        dstValTy, indexOnly);
+  };
+  auto verifyA5 = [op, srcTy, tmp, dstIdxTy, dstValTy, indexOnly]() {
+    return verifyTColArgReductionOpA5(op, srcTy, tmp.getType(), dstIdxTy,
+                                      dstValTy, indexOnly);
+  };
   return dispatchVerifierByArch(op, verifyA2A3, verifyA5);
 }
 
 LogicalResult pto::TColArgMaxOp::verify() {
+  Value dstVal = getDstVal();
   return verifyTColArgReductionOp(getOperation(), getSrc().getType(), getTmp(),
-                                  getDst().getType());
+                                  getDstIdx().getType(),
+                                  dstVal ? dstVal.getType() : Type(), !dstVal);
 }
 
 LogicalResult pto::TColMinOp::verify() {
@@ -126,8 +137,10 @@ LogicalResult pto::TColMinOp::verify() {
 }
 
 LogicalResult pto::TColArgMinOp::verify() {
+  Value dstVal = getDstVal();
   return verifyTColArgReductionOp(getOperation(), getSrc().getType(), getTmp(),
-                                  getDst().getType());
+                                  getDstIdx().getType(),
+                                  dstVal ? dstVal.getType() : Type(), !dstVal);
 }
 
 static ParseResult resolveRequiredOperand(
@@ -204,27 +217,26 @@ ParseResult mlir::pto::TColSumOp::parse(OpAsmParser &parser, OperationState &res
 }
 
 void mlir::pto::TColSumOp::print(OpAsmPrinter &p) {
+  // isBinary defaults to false, so !getIsBinary() means "absent or false" --
+  // the only states whose attribute can be elided without changing semantics.
+  SmallVector<StringRef, mlir::pto::kValue2> elidedAttrs = {"operandSegmentSizes"};
+  if (!getIsBinary()) {
+    elidedAttrs.push_back("isBinary");
+  }
   if (getTmp()) {
     // Format 2: ins(%src, %tmp {isBinary = ...}: type, type) outs(%dst : type)
     p << " ins(" << getSrc() << ", " << getTmp();
-    // Print isBinary attribute if present
-    SmallVector<StringRef, mlir::pto::kValue2> elidedAttrs = {"operandSegmentSizes"};
-    if (!getIsBinaryAttr() || getIsBinaryAttr().getValue() == false) {
-      elidedAttrs.push_back("isBinary");
-    }
     p.printOptionalAttrDict((*this)->getAttrs(), elidedAttrs);
     p << " : " << getSrc().getType() << ", " << getTmp().getType() << ")";
   } else {
-    // Format 1: ins(%src : type) outs(%dst : type)
+    // Format 1: ins(%src : type) outs(%dst : type) {isBinary = ...}
     p << " ins(" << getSrc() << " : " << getSrc().getType() << ")";
   }
 
   p << " outs(" << getDst() << " : " << getDst().getType() << ")";
 
-  // Print remaining attributes for format 1 (excluding isBinary)
   if (!getTmp()) {
-      SmallVector<StringRef, mlir::pto::kValue2> elidedAttrs = {"isBinary", "operandSegmentSizes"};
-      p.printOptionalAttrDict((*this)->getAttrs(), elidedAttrs);
+    p.printOptionalAttrDict((*this)->getAttrs(), elidedAttrs);
   }
 }
 

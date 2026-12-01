@@ -6,9 +6,11 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
+#include "PTO/Support/CodeConstants.h"
 #include "PTO/Transforms/Passes.h"
 #include "PTO/Transforms/VecScopeMemBar/VecScopeMemBarAnalysis.h"
 #include "PTO/Transforms/VecScopeMemBar/VecScopeMemBarCodegen.h"
+#include "PTO/Transforms/VecScopeMemBar/VecScopeMemBarVersioning.h"
 #include "PTO/Transforms/VecScopeMemBar/VecScopeMemBarPlacement.h"
 
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
@@ -37,15 +39,16 @@ struct PTOInsertVecScopeMemBarPass : pto::impl::PTOInsertVecScopeMemBarBase<PTOI
     void runOnOperation() override
     {
         func::FuncOp func = getOperation();
+        versionDynamicStoreStreams(func);
 
-        SmallVector<Operation*, 4> scopes;
+        SmallVector<Operation*, mlir::pto::kValue4> scopes;
         func.walk([&](Operation* op) {
             if (isa<pto::VecScopeOp, pto::StrictVecScopeOp>(op)) {
                 scopes.push_back(op);
             }
         });
 
-        auto analyzeAndApply = [&](FailureOr<VecScopeMemBarAnalysisResult> result) {
+        auto analyzeAndApply = [](FailureOr<VecScopeMemBarAnalysisResult> result) {
             if (failed(result)) {
                 return failure();
             }

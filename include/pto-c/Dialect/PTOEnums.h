@@ -23,8 +23,8 @@
 // value-drift asserts), no exported C API signature uses these enum types, and
 // scoped enums avoid leaking the enumerator names into the enclosing namespace.
 //
-// CmpMode, Coalesce and MaskPattern are already mirrored in pto-c/Dialect/PTO.h
-// and are intentionally NOT redefined here.
+// CmpMode, Coalesce and MaskPattern are already mirrored in
+// pto-c/Dialect/PTOCAPI.h and are intentionally NOT redefined here.
 //
 //===----------------------------------------------------------------------===//
 
@@ -52,6 +52,34 @@ enum class MlirPTOFenceScope {
 enum class MlirPTOLoadCachePolicy {
   Default = 0,
   L2Bypass = 1,
+};
+
+enum class MlirPTOUrmaCqePolicy {
+  NoCqe = 0,
+  OneCqe = 1,
+  Final = 2,
+};
+
+enum class MlirPTOAsyncSubmitMode {
+  Immediate = 0,
+  Defer = 1,
+  DeferAndSubmit = 2,
+};
+
+enum class MlirPTOLoadL2Hint {
+  NormalFirstVictim = 0,
+  NormalLastVictim = 1,
+  NormalPersistent = 2,
+  NotAllocKeep = 4,
+  NotAllocClean = 5,
+  NotAllocDrop = 6,
+};
+
+enum class MlirPTOStoreL2Hint {
+  NormalFirstVictim = 0,
+  NormalLastVictim = 1,
+  NormalPersistent = 2,
+  NotAllocClean = 4,
 };
 
 enum class MlirPTOBLayout {
@@ -90,8 +118,12 @@ enum class MlirPTORoundMode {
 };
 
 enum class MlirPTODivPrecision {
-  Default = 0,
-  HighPrecision = 1,
+  Intrinsic = 0,
+  DiffCompensation = 1,
+  Precision1UlpFtzTrue = 2,
+  Precision0UlpFtzTrue = 3,
+  Precision0UlpFtzFalse = 4,
+  Precision1UlpFtzFalse = 5,
 };
 
 enum class MlirPTOExpPrecision {
@@ -165,6 +197,10 @@ enum class MlirPTOLayout {
   NZ = 2,
   MX_A_ZZ = 3,
   MX_B_NN = 4,
+  MX_A_ND = 5,
+  MX_A_DN = 6,
+  MX_B_ND = 7,
+  MX_B_DN = 8,
 };
 
 enum class MlirPTOConvLayout {

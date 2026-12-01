@@ -212,7 +212,7 @@ def addptr(base_ptr, index_offset):
     return wrap_surface_value(
         _pto.AddPtrOp(
             unwrap_surface_value(base_ptr),
-            _coerce_index(index_offset, context="addptr(ptr, offset)"),
+            _coerce_element_offset(index_offset, context="addptr(ptr, offset)"),
         ).result
     )
 
@@ -243,20 +243,79 @@ def _normalize_vcvt_round_mode(mode, *, context: str):
         raise ValueError(f"{context} does not support rnd {mode!r}; expected one of {expected}")
     return normalized
 
+# AscendC DivAlgo spellings -> generated PTO_DivPrecisionEnum case names. The
+# IR token (0ulp_ftz_true, ...) is what callers write, while dir(enum_cls) only
+# exposes the C++ case names.
+# C++ case name -> IR mnemonic, used only for error messages.
+_DIV_ALGO_CASE_SPELLINGS = {
+    "Intrinsic": "intrinsic",
+    "DiffCompensation": "diff_compensation",
+    "Precision1UlpFtzTrue": "precision_1ulp_ftz_true",
+    "Precision0UlpFtzTrue": "precision_0ulp_ftz_true",
+    "Precision0UlpFtzFalse": "precision_0ulp_ftz_false",
+    "Precision1UlpFtzFalse": "precision_1ulp_ftz_false",
+}
+
+_DIV_ALGO_CASE_NAMES = {
+    # canonical DivAlgo spelling
+    "intrinsic": "Intrinsic",
+    "diffcompensation": "DiffCompensation",
+    "precision1ulpftztrue": "Precision1UlpFtzTrue",
+    "precision0ulpftztrue": "Precision0UlpFtzTrue",
+    "precision0ulpftzfalse": "Precision0UlpFtzFalse",
+    "precision1ulpftzfalse": "Precision1UlpFtzFalse",
+    # accepted shorthands
+    "1ulpftztrue": "Precision1UlpFtzTrue",
+    "0ulpftztrue": "Precision0UlpFtzTrue",
+    "0ulpftzfalse": "Precision0UlpFtzFalse",
+    "1ulpftzfalse": "Precision1UlpFtzFalse",
+    "ulp1ftztrue": "Precision1UlpFtzTrue",
+    "ulp0ftztrue": "Precision0UlpFtzTrue",
+    "ulp0ftzfalse": "Precision0UlpFtzFalse",
+    "ulp1ftzfalse": "Precision1UlpFtzFalse",
+}
+
+
+def _allowed_enum_spellings(enum_cls):
+    """Return the user-facing spellings for an enum, not the C++ case names."""
+    spellings = []
+    for name in dir(enum_cls):
+        if name.startswith("_") or name == "name":
+            continue
+        if not name[:1].isupper():
+            continue
+        spelling = _DIV_ALGO_CASE_SPELLINGS.get(name)
+        spellings.append(spelling if spelling else name)
+    return ", ".join(spellings)
+
+
 def _normalize_enum_attr(value, *, enum_cls, attr_cls, context: str):
     if value is None or isinstance(value, Attribute):
         return value
     token = value if isinstance(value, str) else getattr(value, "name", None)
     if token is not None:
         normalized = "".join(ch for ch in str(token) if ch.isalnum()).lower()
+        alias = _DIV_ALGO_CASE_NAMES.get(normalized)
+        if alias is not None and hasattr(enum_cls, alias):
+            return attr_cls.get(getattr(enum_cls, alias))
         candidates = [
             name for name in dir(enum_cls)
             if not name.startswith("_")
             and "".join(ch for ch in name if ch.isalnum()).lower() == normalized
         ]
+        # ``high_precision`` predates the DivAlgo selector; point the caller at
+        # the family-specific replacement instead of just listing case names.
+        if normalized == "highprecision":
+            raise ValueError(
+                f"{context} no longer accepts 'high_precision'; pick an explicit "
+                f"algorithm: 'precision_0ulp_ftz_true' for the compensated "
+                f"residual search, 'precision_0ulp_ftz_false' for the normalised "
+                f"0-ULP path, or 'precision_1ulp_ftz_false' for the 1-ULP path "
+                f"(see docs/user_guide/08-compute-operations.md)")
         if not candidates:
-            allowed = ", ".join(name for name in dir(enum_cls) if not name.startswith("_"))
-            raise ValueError(f"{context} does not support {value!r}; expected one of {allowed}")
+            raise ValueError(
+                f"{context} does not support {value!r}; expected one of "
+                f"{_allowed_enum_spellings(enum_cls)}")
         value = getattr(enum_cls, candidates[0])
     return attr_cls.get(value)
 
@@ -456,14 +515,39 @@ def _pointer_element_type(ptr_value, *, context: str):
             raise TypeError(f"{context} expects a PTO pointer or memref-backed address, got {raw_type}") from exc
 
 
-def _coerce_index(value, *, context: str):
+def _coerce_scalar_operand(value, *, context: str, coerce, expectation: str):
+    """Unwrap one authored operand and normalize it, reporting the surface type."""
     raw_value = unwrap_surface_value(value)
     try:
-        return coerce_runtime_index_value(raw_value, context=context)
+        return coerce(raw_value, context=context)
     except TypeError as exc:
         if hasattr(raw_value, "type"):
-            raise TypeError(f"{context} expects an index-like scalar, got {raw_value.type}") from exc
+            raise TypeError(f"{context} expects {expectation}, got {raw_value.type}") from exc
         raise
+
+
+def _coerce_index(value, *, context: str):
+    return _coerce_scalar_operand(
+        value,
+        context=context,
+        coerce=coerce_runtime_index_value,
+        expectation="an index-like scalar",
+    )
+
+
+def _coerce_element_offset(value, *, context: str):
+    """Normalize an element offset operand; an integer keeps its own width.
+
+    Unlike an index-shaped operand (a loop bound, a tile coordinate), an element
+    offset of pto.addptr and of the pointer-based memory ops may be a signless
+    integer, so no index conversion is inserted here.
+    """
+    return _coerce_scalar_operand(
+        value,
+        context=context,
+        coerce=coerce_runtime_element_offset_value,
+        expectation="an index or integer element offset",
+    )
 
 
 def _coerce_vunpack_part(part, *, context: str):
@@ -482,6 +566,7 @@ def _coerce_vunpack_part(part, *, context: str):
 def init_align():
     """``pto.init_align`` – materialize the initial alignment state."""
     return wrap_surface_value(_pto.InitAlignOp(_pto.AlignType.get()).result)
+
 
 def _emit_unary_vec_op(op_ctor, inp, mask):
     _reject_low_precision_vreg_operands(inp, context=f"pto.{_surface_name_for_op_ctor(op_ctor)}(...)")

@@ -11,6 +11,7 @@
 #include "PTO/IR/PTOTypeUtils.h"
 #include "PTO/Transforms/Passes.h"
 #include "PTO/Transforms/TileOpExpansionUtils.h"
+#include "ArgReductionTemplateUtils.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -461,13 +462,7 @@ static std::optional<std::string> getTCvtRoundModeString(pto::TCvtOp op) {
 }
 
 static StringRef getPrecisionTypeString(pto::DivPrecision precision) {
-  switch (precision) {
-  case pto::DivPrecision::Default:
-    return "default";
-  case pto::DivPrecision::HighPrecision:
-    return "high_precision";
-  }
-  llvm_unreachable("unknown DivPrecision");
+  return pto::getDivAlgoToken(precision);
 }
 
 static StringRef getPrecisionTypeString(pto::ExpPrecision precision) {
@@ -823,14 +818,16 @@ static bool appendOperandSpecJson(std::string &json, Value operand,
 
 static std::optional<std::string>
 buildOperandSpecsJson(Operation *operation) {
-  std::string json = "[";
-  for (auto [index, operand] : llvm::enumerate(operation->getOperands())) {
-    if (index != 0) {
-      json += ",";
-    }
-    if (!appendOperandSpecJson(json, operand, operation)) {
-      return std::nullopt;
-    }
+    SmallVector<Value, mlir::pto::kValue4> operands = pto::detail::getArgReductionTemplateOperands(operation);
+
+    std::string json = "[";
+    for (auto [index, operand] : llvm::enumerate(operands)) {
+        if (index != 0) {
+            json += ",";
+        }
+        if (!appendOperandSpecJson(json, operand, operation)) {
+            return std::nullopt;
+        }
   }
   json += "]";
   return json;

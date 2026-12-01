@@ -19,13 +19,13 @@ VMI is not a replacement for the existing top-level vector helpers
 remain the established PTODSL vector programming surface, while `pto.vmi` is
 the explicit, instruction-set-oriented alternative.
 
-## 14.1 VMI logical types
+## 14.1 VMI logical types and value constructors
 
-VMI introduces two logical type constructors. They describe a logical vector
-register and a logical predicate mask at the PTODSL level — the physical
-register mapping is handled by the backend.
+VMI exposes type descriptors for logical vectors and predicate masks, along
+with SSA constructors for unspecified vector and mask values. The descriptors
+carry the logical shape; the backend handles the physical register mapping.
 
-### `pto.vmi.vreg(lanes, dtype) -> TypeDescriptor`
+### `pto.vmi.vreg_type(lanes, dtype) -> TypeDescriptor`
 
 **Description**: Creates a logical VMI vector register type descriptor.
 `lanes` is the logical lane count (not a physical register count). `dtype` is
@@ -50,7 +50,7 @@ a PTODSL element type token such as `pto.f32`, `pto.f16`, `pto.i32`, etc.
   counts are `1`, `2`, `4`, `8` — the logical value then occupies only part
   of one physical register.
 - `lanes · bitwidth(dtype)` determines the physical register count
-  `K = ⌈ lanes · bitwidth(dtype) / 2048 ⌉`. Each physical register is
+  `K = max(1, ⌈ lanes · bitwidth(dtype) / 2048 ⌉)`. Each physical register is
   256 B (2048 bits).
 - Individual operations may impose additional operation-specific shape,
   layout, or mask restrictions on top of these lane counts; see each op's
@@ -63,22 +63,22 @@ a PTODSL element type token such as `pto.f32`, `pto.f16`, `pto.i32`, etc.
   | `f16`, `bf16`, `i16`, `ui16`, `si16` | 16 | 128 | 64, 128, 256 |
   | `i8`, `ui8`, `si8`, `fp8_e4m3`, `fp8_e5m2` | 8 | 256 | 64, 128, 256 |
 
-- Compact/partial vectors (`K < 1` in the formula above, e.g. `vreg(64, pto.f16)`
-  = 128 B) still occupy one physical register; lanes outside the logical value
-  are undefined and must be masked out.
+- Compact/partial vectors with fewer than 2048 logical bits (for example,
+  `vreg_type(64, pto.f16)` = 128 B) still occupy one physical register. Lanes
+  outside the logical vector must be masked out.
 
 **Example**:
 
 ```python
-vec_f32 = pto.vmi.vreg(64, pto.f32)    # 1 physical reg (64 × 32b = 256B)
-vec_i32 = pto.vmi.vreg(64, pto.i32)    # 1 physical reg
-vec_f16 = pto.vmi.vreg(128, pto.f16)   # 1 physical reg (128 × 16b = 256B)
-vec_f32_x2 = pto.vmi.vreg(128, pto.f32) # 2 physical regs (128 × 32b = 512B)
+vec_f32 = pto.vmi.vreg_type(64, pto.f32)    # 1 physical reg (64 × 32b = 256B)
+vec_i32 = pto.vmi.vreg_type(64, pto.i32)    # 1 physical reg
+vec_f16 = pto.vmi.vreg_type(128, pto.f16)   # 1 physical reg (128 × 16b = 256B)
+vec_f32_x2 = pto.vmi.vreg_type(128, pto.f32) # 2 physical regs (128 × 32b = 512B)
 ```
 
 ---
 
-### `pto.vmi.mask(lanes) -> TypeDescriptor`
+### `pto.vmi.mask_type(lanes) -> TypeDescriptor`
 
 **Description**: Creates a logical VMI mask type descriptor. The predicate
 granularity is always per-lane: one mask bit governs one vector lane.
@@ -97,37 +97,55 @@ granularity is always per-lane: one mask bit governs one vector lane.
 
 **Constraints**:
 
-- `lanes` must match the lane count of the vector being gated. A `mask(64)`
-  gates a `vreg(64, ...)`; a `mask(128)` gates a `vreg(128, ...)`.
+- `lanes` must match the lane count of the vector being gated. A
+  `mask_type(64)` gates a `vreg_type(64, ...)`; a `mask_type(128)` gates a
+  `vreg_type(128, ...)`.
 
 **Example**:
 
 ```python
-mask64 = pto.vmi.mask(64)    # gates a vreg(64, ...)
-mask128 = pto.vmi.mask(128)  # gates a vreg(128, ...)
+mask64 = pto.vmi.mask_type(64)    # type for a mask over 64 lanes
+mask128 = pto.vmi.mask_type(128)  # type for a mask over 128 lanes
 ```
 
 **About VMI layouts.** A VMI logical vector value may span `K` physical vector
 registers (256 B each). PTOAS tracks the logical lane layout internally during
-lowering; PTODSL does not expose layout selection on `pto.vmi.vreg(...)` or
-`pto.vmi.mask(...)`. Two common internal layouts are:
+lowering; PTODSL does not expose layout selection on `pto.vmi.vreg_type(...)`,
+`pto.vmi.mask_type(...)`, or their value constructors. Two common internal layouts are:
 
 | Layout | Description |
 |--------|-------------|
 | `contiguous` (default) | Stride-1 mapping: lane `i` sits at position `i mod (2048/bitwidth(T))` within physical register `⌊i / (2048/bitwidth(T))⌋` |
-| `deinterleaved` | Parity split: EVEN lanes occupy the first `K/2` physical registers, ODD lanes occupy the second `K/2`. This is the natural output layout of a widening `vcvt` (e.g., `f16 → f32`) or `vdintlv` |
+| `deinterleaved` | Parity split: EVEN lanes occupy the first `K/2` physical registers, ODD lanes occupy the second `K/2`. This is the natural output layout of a widening `vcvt` (e.g., `f16 → f32`) |
 
-Layouts are a lowering concern managed by `ptoas`. The system
-propagates layouts automatically through Category A ops (most elementwise
-compute) and inserts materialization at Category C boundaries. In day-to-day
-authoring you do not spell layouts explicitly; just declare the logical lane
-count and element type, and let PTOAS infer the internal layout.
+Layouts are a lowering concern managed by `ptoas`. The system propagates
+layouts automatically through Category A ops (most elementwise compute) and
+inserts materialization at Category C boundaries. In day-to-day authoring you
+do not spell layouts explicitly; declare the logical lane count and element
+type and let PTOAS infer the internal layout.
 
-VMI types are mainly used as type annotations. They
-are not Python callables that produce values — use `pto.vmi.vload`,
-`pto.vmi.vci`, etc. to produce actual VMI vector values, and
-`pto.vmi.create_mask` to produce actual VMI mask
-values.
+### `pto.unspecified_value(type) -> SSA value`
+
+Creates a typed vector or mask SSA value whose initial contents are
+unspecified. Pass a VMI type descriptor such as `pto.vmi.vreg_type(...)` or
+`pto.vmi.mask_type(...)`; physical `pto.vreg_type(...)` and `pto.mask_type(...)`
+descriptors are also accepted. Define each lane or predicate bit before it can
+affect an observable result.
+
+```python
+scratch = pto.unspecified_value(pto.vmi.vreg_type(64, pto.f32))
+```
+
+For convenience, the VMI namespace provides equivalent typed constructors:
+
+```python
+scratch = pto.vmi.vreg(64, pto.f32)
+predicate = pto.vmi.mask(64)
+```
+
+These constructors produce SSA values, not type descriptors. Type descriptors
+remain available as `pto.vmi.vreg_type(...)` and `pto.vmi.mask_type(...)`.
+Use `pto.vmi.create_mask` when the desired mask is a prefix or grouped mask.
 
 ---
 
@@ -451,7 +469,7 @@ operands. They form the arithmetic core of VMI SIMD kernels.
 #### `pto.vmi.vadd(lhs, rhs, mask=None, *, pmode=None) -> VRegType`
 #### `pto.vmi.vsub(lhs, rhs, mask=None, *, pmode=None) -> VRegType`
 #### `pto.vmi.vmul(lhs, rhs, mask=None, *, pmode=None) -> VRegType`
-#### `pto.vmi.vdiv(lhs, rhs, mask=None, *, pmode=None) -> VRegType`
+#### `pto.vmi.vdiv(lhs, rhs, mask=None, *, precision=None, pmode=None) -> VRegType`
 #### `pto.vmi.vmax(lhs, rhs, mask=None, *, pmode=None) -> VRegType`
 #### `pto.vmi.vmin(lhs, rhs, mask=None, *, pmode=None) -> VRegType`
 #### `pto.vmi.vand(lhs, rhs, mask=None, *, pmode=None) -> VRegType`
@@ -499,12 +517,69 @@ out = pto.vmi.vmul(scale, data, full_mask)
 - The result type is inferred from `lhs`.
 - For bitwise ops (`vand`, `vor`, `vxor`, `vshl`, `vshr`), integer element
   types are expected. Floating-point usage is rejected.
-- `vshr` performs arithmetic right shift for signed element types and logical
-  right shift for unsigned element types.
+- `vshr` performs arithmetic right shift for signed element types (`si*`) and
+  logical right shift for unsigned (`ui*`) and signless (`i*`) element types.
+- `vdiv` accepts `f16`, `f32`, and, on A5, signed, unsigned, or signless 16-bit
+  and 32-bit integers. 
 
 ---
 
-### 14.4.2 Unary vector
+### 14.4.2 Carry-chain integer arithmetic
+
+#### `pto.vmi.vaddc(lhs, rhs, mask) -> (VRegType, MaskType)`
+#### `pto.vmi.vsubc(lhs, rhs, mask) -> (VRegType, MaskType)`
+#### `pto.vmi.vaddcs(lhs, rhs, carry_in, mask) -> (VRegType, MaskType)`
+#### `pto.vmi.vsubcs(lhs, rhs, carry_in, mask) -> (VRegType, MaskType)`
+
+**Description**: 32-bit integer add / subtract with a per-lane carry predicate
+as a second result. Every call returns a pair `(value, carry)`:
+
+- `vaddc` returns `(sum, carry)`: `carry[i] = 1` when lane `i`'s addition
+  produced a carry out of bit 31.
+- `vsubc` returns `(difference, borrow_free)` with **not-borrow** semantics:
+  the comparison is unsigned, `carry[i] = 1` means no borrow occurred, and
+  `carry[i] = 0` means a borrow occurred.
+- `vaddcs` / `vsubcs` additionally consume a `carry_in` mask so several lanes
+  or words can be chained into multi-precision arithmetic. In `vsubcs`, each
+  lane computes `lhs[i] - rhs[i] - (1 - carry_in[i])`; a carry-in of 0
+  propagates a borrow, and the carry-out uses the same not-borrow encoding.
+
+**Parameters**:
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `lhs` | `VRegType` | First 32-bit integer operand vector |
+| `rhs` | `VRegType` | Second operand vector, identical type to `lhs` |
+| `carry_in` | VMI mask | Carry input mask (`vaddcs` / `vsubcs` only) |
+| `mask` | VMI mask | **Required.** Predicate mask gating lane participation |
+
+**Returns**:
+
+| Return Value | Type | Description |
+|--------------|------|-------------|
+| `value` | `VRegType` | Sum / difference vector, same type as `lhs` |
+| `carry` | VMI mask | Per-lane carry (or not-borrow) output, same lane count as the data vectors |
+
+**Example**:
+
+```python
+sum0, carry = pto.vmi.vaddc(lo_words_a, lo_words_b, mask)
+sum1, carry2 = pto.vmi.vaddcs(hi_words_a, hi_words_b, carry, mask)
+diff, borrow_free = pto.vmi.vsubc(a, b, mask)
+```
+
+**Constraints**:
+- `lhs` and `rhs` must be identical 32-bit integer VMI vectors (`i32`, `si32`,
+  or `ui32` elements).
+- `mask`, `carry`, and `carry_in` all use the same logical lane count and
+  layout as the data vectors, and all physical mask parts use `b32`
+  granularity.
+- `carry_in` must have the identical VMI mask type as `mask`.
+- These operations do not take `pmode`; the carry output follows the mask.
+
+---
+
+### 14.4.3 Unary vector
 
 #### `pto.vmi.vabs(source, mask=None, *, pmode=None) -> VRegType`
 #### `pto.vmi.vneg(source, mask=None, *, pmode=None) -> VRegType`
@@ -513,35 +588,43 @@ out = pto.vmi.vmul(scale, data, full_mask)
 #### `pto.vmi.vln(source, mask=None, *, pmode=None) -> VRegType`
 #### `pto.vmi.vsqrt(source, mask=None, *, pmode=None) -> VRegType`
 #### `pto.vmi.vnot(source, mask=None, *, pmode=None) -> VRegType`
+#### `pto.vmi.vnot(source) -> MaskType` (predicate complement form)
 
 **Description**: Element-wise unary operation: `result[i] = op(source[i])` for
 active lanes. `vrelu` = `max(0, x)`, `vnot` = bitwise NOT (integer types
 only).
 
+`vnot` has a second, predicate form: when `source` is a VMI mask value,
+`pto.vmi.vnot(source)` returns the per-lane predicate complement as a mask
+(`result[i] = 1 - source[i]`). In this form the operand and the result are
+both masks, and a governing `mask` argument and `pmode` are not accepted —
+passing either is an error.
+
 **Parameters**:
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `source` | `VRegType` | Input vector |
-| `mask` | VMI mask or `None` | Optional predicate mask gating lane participation |
-| `pmode` | `str` or `None` | Optional predicate mode: `"zero"` writes 0 to predicate-inactive lanes |
+| `source` | `VRegType` or VMI mask | Input vector; a mask value selects the predicate complement form |
+| `mask` | VMI mask or `None` | Optional predicate mask gating lane participation (vector form only) |
+| `pmode` | `str` or `None` | Optional predicate mode: `"zero"` writes 0 to predicate-inactive lanes (vector form only) |
 
 **Returns**:
 
 | Return Value | Type | Description |
 |--------------|------|-------------|
-| `result` | `VRegType` | Result vector (same shape and element type as `source`) |
+| `result` | `VRegType` or VMI mask | Result vector, or the complement mask in the predicate form |
 
 **Example**:
 
 ```python
 activated = pto.vmi.vrelu(src, mask)
 inverted = pto.vmi.vnot(int_vec)
+inv_pred = pto.vmi.vnot(sel_mask)  # predicate complement: MaskType -> MaskType
 ```
 
 ---
 
-### 14.4.3 Vector-scalar
+### 14.4.4 Vector-scalar
 
 Formal `pto.vmi` vector-scalar ops in VMI v0.1:
 
@@ -802,14 +885,31 @@ group_max = pto.vmi.vcmax(
 
 ## 14.7 Conversion and reinterpretation
 
-### `pto.vmi.vcvt(source, to_dtype, *, rounding=None, saturate=None, pmode=None) -> VRegType`
+### `pto.vmi.vcvt(source, to_dtype, mask=None, *, rounding=None, saturate=None, pmode=None) -> VRegType`
 
 **Description**: Numeric type conversion between VMI vector element types.
 Converts the element type of `source` to the target element type. PTODSL
 infers the result vector type from the source lane count/layout and `to_dtype`.
+An optional `mask` restricts the conversion to the active source lanes; the
+mask is carried as the predicate of the emitted `pto.vmi.vcvt` and reaches
+`pto.vcvt` during lowering.
 
 For `vcvt`, signless integer types (`i8`/`i16`/`i32`) are treated as
 unsigned. Use `siN` types for signed conversion semantics.
+
+Integer-to-integer conversions are limited to the supported VCVTII pairs:
+
+- Widening: `ui8→ui16/ui32`, `si8→si16/si32`, `ui16→ui32`, and
+  `si16→si32/ui32`. The `si16→ui32` conversion maps negative inputs to zero.
+- Narrowing: `ui16→ui8`, `si16→ui8`, `ui32→ui8/ui16/si16`, and
+  `si32→ui8/ui16/si16`, with `saturate="SAT"` or `"NOSAT"`.
+- A signed 8-bit result from a 16/32-bit integer source is supported with
+  `saturate="NOSAT"` and keeps the low 8 result bits. `saturate="SAT"` is
+  rejected for these pairs.
+
+Other integer width/sign pairs are rejected, even when the destination is
+wider. A `vcvt` mask selects input lanes for both widening and narrowing; masked
+off results are zero.
 
 **Parameters**:
 
@@ -817,6 +917,7 @@ unsigned. Use `siN` types for signed conversion semantics.
 |-----------|------|-------------|
 | `source` | `VRegType` | Input vector (source element type) |
 | `to_dtype` | `DType` | Target element type. PTODSL derives the result vector type from the source lane count/layout and this dtype |
+| `mask` | VMI mask or `None` | Optional predicate over the source lanes. Omitted means all lanes are converted. Its lane count, granularity and layout follow `source` |
 | `rounding` | rounding mode or `None` | Optional rounding mode token |
 | `saturate` | `"SAT"`, `"NOSAT"`, or `None` | Saturation mode. For fp-narrow, int-narrow, and fp-to-int, `None` defaults to `"SAT"` |
 | `pmode` | `str` or `None` | Optional predicate mode: `"zero"` writes 0 to predicate-inactive lanes |
@@ -832,11 +933,19 @@ unsigned. Use `siN` types for signed conversion semantics.
 ```python
 wide = pto.vmi.vcvt(src_f16, pto.f32)
 narrow = pto.vmi.vcvt(src_f32, pto.f16)
+partial = pto.vmi.create_mask(active_lanes, size=64)
+masked = pto.vmi.vcvt(src_f32, pto.f16, partial)
 ```
 
 **Constraints**:
-- The masked form of `vcvt` is not yet supported by the current PTODSL/IR
-  implementation. It remains part of the VMI ISA contract for future support.
+- The optional `mask` gates lane conversion: a lane whose predicate bit is
+  cleared produces `0` in the result. A masked conversion is therefore not a
+  merge with the previous destination value, and it follows the same
+  zero-inactive-lane contract as `pto.vcvt`.
+- The mask's granularity is the source element width, and its lane count and
+  layout must follow `source` because one predicate lane describes one source
+  lane. The IR verifier rejects a mask that does not follow `source`, so
+  PTODSL passes the mask through without re-deriving its type.
 - Authored VMI IR requires explicit `"SAT"` or `"NOSAT"` for fp-narrow,
   int-narrow, and fp-to-int. PTODSL uses `"SAT"` when `saturate` is omitted
   for these directions.
@@ -1111,15 +1220,22 @@ as `vdhist` but each bin accumulates the sum of counts for all bins ≤ its inde
 ### `pto.vmi.vgather(source, offsets, mask, *, pmode=None) -> VRegType`
 
 **Description**: Indexed gather from a UB pointer using per-lane element
-offsets. Only masked-on lanes participate; masked-off lanes produce an
-unspecified value.
+offsets. Only masked-on lanes participate; masked-off lanes are written as 0
+(zero fill), consistent with `pmode="zero"`.
+
+Signed and signless offsets preserve their bits when interpreted as unsigned
+element positions. For example, the signed byte bit pattern `0x80` selects
+element 128, and the signed 16-bit pattern `0x8000` selects element 32768,
+including for 32-bit sources. Normalization and zero-extension do not clamp or
+check bounds; active offsets must refer to valid elements. The same offset
+semantics apply to `pto.vmi.vscatter`.
 
 **Parameters**:
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `source` | `PtrType` (ub) | UB source pointer |
-| `offsets` | `VRegType` | Per-lane element offsets (integer VMI vector) |
+| `offsets` | `VRegType` | Per-lane element offsets. Signed/signless integer offsets are first interpreted as same-width unsigned. For 32-bit sources, 8/16-bit offsets are then zero-extended to `ui32`; for 8/16-bit sources, 8-bit offsets are zero-extended to `ui16`. Wider offsets are never implicitly narrowed. |
 | `mask` | VMI mask | **Required.** Predicate mask gating lane participation |
 | `pmode` | `str` or `None` | Optional predicate mode: `"zero"` writes 0 to predicate-inactive lanes |
 
@@ -1132,6 +1248,11 @@ unspecified value.
 **Constraints**:
 - PTODSL infers the result lane count from `offsets` and the element type
   from `source`.
+- The offset element width selects the gather path: B32 (`i32`/`ui32`
+  offsets) gathers `i32`/`ui32`/`f32` elements; B16 (`i16`/`ui16` offsets)
+  gathers `i16`/`ui16`/`f16`/`bf16` elements. 8-bit integer sources are
+  gathered through the B16 path with zero extension: an `i8` source yields an
+  `i16` result and a `ui8` source yields a `ui16` result.
 
 ---
 
@@ -1175,7 +1296,7 @@ irregular memory locations using per-lane element offsets.
 |-----------|------|-------------|
 | `value` | `VRegType` | Source vector to scatter |
 | `destination` | `PtrType` (ub) | UB destination pointer |
-| `offsets` | `VRegType` | Per-lane element offsets (integer VMI vector) |
+| `offsets` | `VRegType` | Per-lane element offsets. Signed/signless integer offsets are first interpreted as same-width unsigned. For 32-bit values, 8/16-bit offsets are then zero-extended to `ui32`; for 8/16-bit values, 8-bit offsets are zero-extended to `ui16`. Wider offsets are never implicitly narrowed. |
 | `mask` | VMI mask | **Required.** Predicate mask gating lane participation |
 | `pmode` | `str` or `None` | Direct lowering accepts `None` or `"zero"`; inactive requests perform no write |
 
@@ -1185,8 +1306,10 @@ irregular memory locations using per-lane element offsets.
 same logical lane count, chosen from `1/2/4/8/64/128/256`. PTODSL rejects other
 counts with `ValueError`, including `96`; this policy does not restrict compiler
 internal VMI shapes. The three operands must lower to unit-stride contiguous
-layouts and the destination must be a UB pointer. Active offsets must be valid
-and pairwise distinct.
+layouts and the destination must be a UB pointer. Active offsets must be valid.
+Duplicate active offsets are allowed: when two or more active lanes share an offset
+only one write is guaranteed and the written value is undefined; programs that need a
+determinate value must use distinct offsets (or a deduplicating/atomic scheme).
 
 B32 uses 32-bit indices and B16/B8 use 16-bit indices. B32/B16 partial physical
 chunks intersect the user mask with a valid-lane prefix. Full chunks reuse the
@@ -1251,20 +1374,34 @@ group_mask = pto.vmi.create_mask(
 - When `group` is present, `size` must be divisible by `group`.
 - In grouped form, `group_size` is inferred as `size / group`.
 - In grouped form, `active_lanes` must be ≤ inferred `group_size`.
+- On A5, a runtime grouped count supports b8, b16, and b32 consumers for
+  contiguous, deinterleaved, and block-deinterleaved masks with unit lane
+  stride and a power-of-two group size. A b32 consumer also supports
+  group-slot masks with unit lane stride. For other group sizes, supply a
+  compile-time constant count.
 
 ---
 
 ## 14.10 Data rearrangement
 
 Rearrangement instructions reorganize data between VMI vector registers
-without touching memory. They are used to switch between interleaved and
-deinterleaved data layouts.
+without touching memory. Both instructions are layout-transparent: the
+outputs keep the lane count, element type, and vreg layout of the inputs.
+They permute lane positions within the logical data stream; they do not
+switch the vreg layout itself.
 
 ### `pto.vmi.vintlv(lhs, rhs, mask, *, pmode=None) -> (VRegType, VRegType)`
 
 **Description**: Interleave two logical vectors lane-by-lane and return the
 result as a pair: `low` contains the interleaved lower half, `high` contains
-the upper half.
+the upper half. For `i` in `[0, L/2)`:
+
+```text
+low[2*i]     = lhs[i]
+low[2*i + 1] = rhs[i]
+high[2*i]     = lhs[L/2 + i]
+high[2*i + 1] = rhs[L/2 + i]
+```
 
 **Parameters**:
 
@@ -1287,7 +1424,14 @@ the upper half.
 
 **Description**: Deinterleave a previously interleaved vector pair. This is
 the inverse of `vintlv`: it separates even-positioned and odd-positioned lanes
-of the logical input stream into two output vectors.
+of the logical input stream into two output vectors. For `i` in `[0, L/2)`:
+
+```text
+even[i]       = lhs[2*i]
+even[L/2 + i] = rhs[2*i]
+odd[i]        = lhs[2*i + 1]
+odd[L/2 + i]  = rhs[2*i + 1]
+```
 
 **Parameters**:
 
@@ -1313,6 +1457,9 @@ even, odd = pto.vmi.vdintlv(lo, hi, mask)
 
 **Constraints**:
 - `lhs` and `rhs` must have the same type.
+- The `L/2` pairing above requires `L` to be even. The legal lane counts for
+  `vintlv` and `vdintlv` are `2`, `4`, `8`, `64`, `128`, and `256`; a
+  one-lane vector is not a legal input for these two instructions.
 - The two returned vectors form one logical interleaved pair. Preserve their
   order when passing them to subsequent ops.
 
@@ -1328,6 +1475,8 @@ surface no longer asks you to spell the full result type manually.
 
 - Same-shape elementwise binary and unary ops: inferred from the first vector
   operand.
+- `vaddc` / `vsubc` / `vaddcs` / `vsubcs`: inferred from `lhs`, returning a
+  `(value, carry)` pair whose carry mask matches the data lane count.
 - Vector-scalar ops: inferred from the source vector.
 - `vci` / `vbrc`: inferred from the typed scalar or vector input plus `size`
   (and `group` for grouped broadcast).
@@ -1365,7 +1514,7 @@ surface no longer asks you to spell the full result type manually.
 
 | Aspect | Top-level helpers | `pto.vmi` |
 |--------|-------------------|-----------|
-| Type system | `VRegType` / `MaskType` | `pto.vmi.vreg(...)` / `pto.vmi.mask(...)` |
+| Type system | `pto.vreg_type(...)` / `pto.mask_type(...)` | `pto.vmi.vreg_type(...)` / `pto.vmi.mask_type(...)` |
 | Naming | `pto.vadd`, `pto.vlds` | `pto.vmi.vadd`, `pto.vmi.vload` |
 | Style | PTODSL vector programming model | Formal VMI instruction set |
 | Predicate creation | `pto.make_mask`, `pto.pset_b32` | `pto.vmi.create_mask` |
@@ -1373,8 +1522,11 @@ surface no longer asks you to spell the full result type manually.
 
 Key differences in practice:
 
-- `pto.vmi.vreg(...)` is distinct from `pto.vreg_type(...)`.
-- `pto.vmi.mask(...)` is distinct from `pto.mask_type(...)`.
+- `pto.vmi.vreg_type(...)` and `pto.vmi.mask_type(...)` describe logical VMI
+  types; `pto.unspecified_value(...)` creates a typed value for either a
+  logical VMI or physical PTO vector/mask type.
+- `pto.vmi.vreg(...)` and `pto.vmi.mask(...)` are convenient VMI value
+  constructors.
 - `pto.vmi.vadd(...)` is a formal VMI call, not a synonym for `pto.vadd(...)`.
 - VMI operations return values rather than writing to destination buffers.
 
@@ -1425,9 +1577,10 @@ def vmi_elementwise(
 | Category | Instructions |
 |----------|-------------|
 | Types | `vreg`, `mask` |
-| Load / Store | `vload`, `vstore`, `vsstb` |
+| Load / Store | `vload`, `vstore` |
 | Index / Broadcast | `vci`, `vbrc` |
 | Binary vector-vector | `vadd`, `vsub`, `vmul`, `vdiv`, `vmax`, `vmin`, `vand`, `vor`, `vxor`, `vshl`, `vshr` |
+| Carry-chain integer | `vaddc`, `vsubc`, `vaddcs`, `vsubcs` |
 | Unary vector | `vabs`, `vneg`, `vrelu`, `vexp`, `vln`, `vsqrt`, `vnot` |
 | Vector-scalar | `pto.vmi.vadd(vector, scalar, mask)` emits `vadds`; other formal `pto.vmi` helpers are `vmuls`, `vmaxs`, `vmins`, `vshls`, `vshrs`; DSL convenience: `vsubs`, `vands`, `vors`, `vxors` |
 | Compare / Select | `vcmp`, `vcmps`, `vsel`, `vselr` |

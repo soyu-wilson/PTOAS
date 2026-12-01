@@ -339,6 +339,11 @@ ptoas input.pto --pto-arch=a5 --pto-backend=vpto \
 ptoas input.pto --pto-arch=a5 --pto-backend=vpto \
   --vpto-print-dtdata=explicit -o output.o
 
+# 输出可重定位 AI Core device object（跳过 host stub 编译与 fatobj 打包）
+# 需要 --pto-backend=vpto 与显式 -o 路径；不支持 mixed pto.backend 输入
+ptoas input.pto --pto-arch=a5 --pto-backend=vpto \
+  --emit-vpto-device-object -o output.o
+
 # 查看当前 ptoas release 版本号
 ptoas --version
 
@@ -369,6 +374,17 @@ bridge 实现，不经 bridge 无法编译），cube 操作默认保持原有 `E
 静态有效尺寸。模块启用打印时，kernel entry 会追加独立的隐藏 DTData 槽，
 用户参数的位置和类型保持不变，不会被重新命名为 DTData。
 
+`--emit-vpto-device-object` 让 VPTO 后端把可重定位的 AI Core device
+object（`ld.lld -r` 合并后的 ELF，cube/vector 同时存在时合并为单个 `.o`）
+直接写入 `-o`，跳过 host stub 编译与 fatobj 打包；默认的 fatobj 输出不受
+影响。该产物面向自带 kernel entry 包装和最终 device 链接的运行时（如
+PyPTO persistent runtime）。导出符号命名规则：kernel entry 为
+`<logical>_mix_aiv`（vector 侧）/ `<logical>_mix_aic`（cube 侧）；其余
+外部可见函数为逻辑名追加 target ABI 后缀——CANN ≥ 9.0.0-beta.2 使用
+`.vector`/`.cube`，更早版本使用 `_mix_aiv`/`_mix_aic`；逻辑名即去掉
+对应后缀后的名字。该模式要求 `--pto-backend=vpto` 与显式 `-o` 路径，
+不支持 mixed `pto.backend` 输入（会得到明确的报错诊断）。
+
 `--vpto-scheduler` 在 VPTO 发射流水线的最终 CSE 之后、发射合法性校验之前运行。
 目标模型仅支持 A5 Vector kernel；规范化后的 Cube 子模块会被跳过，不生成
 调度分析报告。在非 A5 架构上显式启用该选项会报错并终止编译。
@@ -378,7 +394,7 @@ bridge 实现，不经 bridge 无法编译），cube 操作默认保持原有 `E
 
 `--vpto-scheduler-remat` 是 A5 VPTO Vector 优化，必须使用 `--pto-backend=vpto`，且只能与 `--vpto-scheduler=on` 配合。A5 driver 在用户没有显式指定时会随默认的 scheduler `on` 一起启用；可通过 `--vpto-scheduler-remat=false` 单独关闭。它会在首次调度后分析静态压力，但仅在某个调度区间的 vector 峰值严格超过模型上限 32 时，从循环携带值递归构造由目标模型认可的 cheap producer DAG，在前驱深度和代码膨胀预算内于消费点附近重建计算，再重新分析并调度一次；predicate 峰值超过模型上限 7 不会单独触发 vector remat。Planner 会把预算内的候选交给二次调度，即使估算尚未完全达到降压目标；第二次调度失败、没有降低静态 vector 峰值或任一有上限的寄存器压力集最终仍超限时，会回滚全部克隆、use 替换和首次调度顺序。
 
-`--vmi-fastmath` 默认开启。部分 `f32` 到 `bf16` 的 `Z` 舍入且不饱和快速转换可能改变 NaN 结果（例如 `0x7F800001` 可被截断为正无穷 `0x7F80`）；需要保留这类 NaN 转换结果时，可显式传入 `--vmi-fastmath=false`。详见[编译选项说明](docs/zh/tileop/user_guide/compile_options.md)。
+`--vmi-fastmath` 默认开启。它记录整条 VMI 流水线的转换状态（`vmi-layout-assignment` 与 `vmi-to-vpto` 读取同一个值），因此它不仅选择可能改变 NaN 结果的转换快速路径，也决定布局关系：单源分片（K=1）的 `f32` 到 `bf16` `Z` 舍入且不饱和窄化只有在开启时才允许使用稠密 `c -> c` 关系（例如 `0x7F800001` 可被截断为正无穷 `0x7F80`）；需要保留这类 NaN 转换结果时，可显式传入 `--vmi-fastmath=false`，此时该窄化使用 `lane_stride = 2` 关系并在稠密消费者前插入一次打包。详见[编译选项说明](docs/zh/tileop/user_guide/compile_options.md)。
 
 ### 5.2 Python 接口 (Python API)
 

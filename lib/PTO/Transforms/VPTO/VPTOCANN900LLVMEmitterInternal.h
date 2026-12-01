@@ -465,7 +465,7 @@ FailureOr<StringRef> buildVbrCallee(MLIRContext *context, Type resultType);
 FailureOr<StringRef> buildPstuCallee(MLIRContext *context, pto::PstuOp op);
 FailureOr<StringRef> buildVstusCallee(MLIRContext *context, Type valueType);
 FailureOr<StringRef> buildVstusPostCallee(MLIRContext *context, Type valueType);
-StringRef buildVsturCallee(MLIRContext *context);
+FailureOr<StringRef> buildVsturCallee(MLIRContext *context, Type valueType);
 StringRef buildInitAlignCallee(MLIRContext *context);
 StringRef buildSprclrCallee(MLIRContext *context);
 StringRef buildSprstiCallee(MLIRContext *context, bool post);
@@ -477,7 +477,7 @@ StringRef buildThreadfenceBlockCallee(MLIRContext *context);
 StringRef buildVstarCallee(MLIRContext *context);
 StringRef buildVstasCallee(MLIRContext *context, bool post);
 Value buildShuffleControlValue(OpBuilder &builder, Location loc, Value controlValue, int64_t widthValue,
-                               unsigned controlMask);
+                               unsigned bound);
 FailureOr<StringRef> buildAtomicCalleeName(MLIRContext *context, Type ptrType, Type valueType, Attribute signednessAttr,
                                            StringRef opName);
 FailureOr<StringRef> buildL1CacheLoadCallee(MLIRContext *context, Type resultType, pto::L1Cache l1cache);
@@ -509,6 +509,10 @@ FailureOr<StringRef> buildCopyGmToCbufCallee(MLIRContext *context, Type sourceTy
 FailureOr<StringRef> buildCopyGmToCbufMultiNd2NzCallee(MLIRContext *context, Type sourceType);
 FailureOr<StringRef> buildCopyGmToCbufMultiDn2NzCallee(MLIRContext *context, Type sourceType);
 FailureOr<StringRef> buildLoadCbufToCaCallee(MLIRContext *context, Type sourceType);
+StringRef buildSetFmatrixCallee(MLIRContext *context, bool modeB);
+StringRef buildSetPaddingCallee(MLIRContext *context, bool modeB);
+StringRef buildSetL3dRptCallee(MLIRContext *context, bool modeB);
+FailureOr<StringRef> buildLoadL1L0a3dCallee(MLIRContext *context, Type elementType);
 FailureOr<StringRef> buildLoadCbufToCbCallee(MLIRContext *context, Type sourceType);
 FailureOr<StringRef> buildLoadCbufToCaS4Callee(MLIRContext *context, Type sourceType);
 FailureOr<StringRef> buildLoadCbufToCbS4Callee(MLIRContext *context, Type sourceType);
@@ -578,6 +582,8 @@ LogicalResult materializeDecls(ModuleOp module, ArrayRef<PlannedDecl> plannedDec
 
 void populateVPTOArithmeticPatterns(const VPTOTypeConverter &typeConverter, RewritePatternSet &patterns,
                                     LoweringState &state);
+void populateLowerUnspecifiedValueOpPattern(const TypeConverter &typeConverter,
+                                            RewritePatternSet &patterns);
 void populateVPTOMemoryPatterns(const VPTOTypeConverter &typeConverter, RewritePatternSet &patterns,
                                 LoweringState &state);
 void populateVPTOVectorMemoryPatterns(const VPTOTypeConverter &typeConverter, RewritePatternSet &patterns,

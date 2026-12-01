@@ -49,6 +49,7 @@ std::unique_ptr<Pass> createPTOValidatePhysicalSectionBoundariesPass();
 std::unique_ptr<Pass> createPTOMaterializeTileOpSectionsPass();
 std::unique_ptr<Pass> createVPTOSplitCVModulePass();
 std::unique_ptr<Pass> createVPTONormalizeContainerPass();
+std::unique_ptr<Pass> createVPTOPack4StoreMaskNormalizePass();
 std::unique_ptr<Pass> createVPTOResolveBridgeInstancesPass();
 std::unique_ptr<Pass> createVPTOBridgeCallLoweringPass();
 std::unique_ptr<Pass> createPTOLowerBridgeOpsPass(llvm::StringRef policyPath = "");
@@ -61,7 +62,7 @@ LogicalResult lowerPipeFamilyOps(mlir::func::FuncOp func,
 std::unique_ptr<Pass> createPTOVerifyTFreePass();
 
 // Creates a pass for ...
-std::unique_ptr<Pass> createPTOInsertSyncPass();
+std::unique_ptr<Pass> createPTOInsertSyncPass(bool deduplicateSlotEvents = true);
 std::unique_ptr<Pass> createPTOInjectBarrierAllSyncPass();
 std::unique_ptr<Pass>
 createPTOBufidSyncPass(const PTOBufidSyncOptions &options = {});
@@ -88,7 +89,9 @@ createPlanMemoryModernPass(const PlanMemoryOptions &options = {});
 std::unique_ptr<Pass> createPTORemoveRedundantBarrierPass();
 std::unique_ptr<Pass> createPTORematerializeFixpipeVectorQuantPass();
 std::unique_ptr<Pass>
-createPTOMaterializeImplicitTmpPass(bool requireExplicitTmp = false);
+createPTOMaterializeImplicitTmpPass(bool requireExplicitTmp = false,
+                                    bool materializeA5IndexPlaceholder = true);
+std::unique_ptr<Pass> createPTOMaterializeTileIfResultsPass();
 std::unique_ptr<Pass> createPTOResolveBufferSelectPass();
 std::unique_ptr<Pass> createInferPTOLayoutPass();
 std::unique_ptr<Pass> createPTOA5NormalizeTMovPass();
@@ -147,11 +150,15 @@ LogicalResult validateVMILayoutAssignedIR(ModuleOp module,
                                           bool verifyHelperSupports = true);
 std::unique_ptr<Pass> createPTOValidateVMIIRPass();
 std::unique_ptr<Pass> createPTOValidateVMILayoutIRPass();
+std::unique_ptr<Pass> createVMISetFastmathStatePass();
 std::unique_ptr<Pass> createVMIPreAssignmentCombinePass();
 std::unique_ptr<Pass> createVMIExpandImplicitEnsureLayoutsPass();
 std::unique_ptr<Pass> createVMIMaskGranularityAssignmentPass();
 std::unique_ptr<Pass> createVMILayoutRematerializeWeakProducersPass();
 std::unique_ptr<Pass> createVMILayoutAssignmentPass();
+struct VMILayoutPlannerOptions;
+std::unique_ptr<Pass>
+createVMILayoutAssignmentPass(const VMILayoutPlannerOptions &options);
 std::unique_ptr<Pass> createVMILayoutFoldPass();
 std::unique_ptr<Pass> createVMILayoutRematerializePass();
 std::unique_ptr<Pass> createVMILayoutSinkMaterializationPass();
@@ -182,7 +189,6 @@ std::unique_ptr<Pass> createPTOInlineBackendHelpersPass(
 
 /// G3: device-id legality. `bufidCapacity` is K, the number of buffer ids the arch
 /// exposes: 0 on A3, 32 on A5.
-///
 /// `injectFault` names a synthetic fault to append to the gate's own record list, so
 /// that the gate can be shown to catch a class the IR cannot express -- an event id
 /// outside [0, 8) is unrepresentable, because `pto.set_flag` spells its id as an

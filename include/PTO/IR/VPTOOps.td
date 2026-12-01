@@ -36,6 +36,12 @@ def PTO_B16MaskTypeConstraint : Type<
 def PTO_B32MaskTypeConstraint : Type<
   CPred<"::llvm::isa<::mlir::pto::MaskType>($_self) && ::llvm::cast<::mlir::pto::MaskType>($_self).isB32()">,
   "PTO low-level b32 mask type">;
+def PTO_PhysicalValueTypeConstraint : AnyTypeOf<
+  [PTO_VectorType, PTO_MaskTypeConstraint],
+  "PTO physical vector or mask type">;
+def PTO_UnspecifiedValueTypeConstraint : AnyTypeOf<
+  [PTO_PhysicalValueTypeConstraint, VMI_ValueTypeConstraint],
+  "VMI logical or PTO physical vector or mask type">;
 def PTO_AlignTypeConstraint : Type<CPred<"::llvm::isa<::mlir::pto::AlignType>($_self)">,
                                     "PTO low-level align type">;
 
@@ -168,6 +174,21 @@ class PTO_SimtOp<string mnemonic, list<Trait> traits = []>
 class PTO_ScalarOp<string mnemonic, list<Trait> traits = []>
     : PTO_MicroOp<mnemonic, traits>;
 
+// Typed SSA value with unspecified contents at either the VMI or VPTO stage.
+// After type conversion, the LLVM emitter replaces physical values with a
+// backend-supported arbitrary value.
+def PTOUnspecifiedValueOp : PTO_Op<"unspecified_value", [Pure]> {
+  let summary = "Create a typed vector or mask SSA value with unspecified contents";
+  let description = [{
+    Creates a vector or mask SSA value whose initial contents are unspecified.
+    The result type may be a logical VMI type or a physical VPTO type. A
+    program must define each lane or predicate bit before observing it.
+    This is a pure value operation and does not represent a hardware instruction.
+  }];
+  let results = (outs PTO_UnspecifiedValueTypeConstraint:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
+}
+
 def PTOLoadOp : PTO_ScalarOp<"load", [
     OpPipeInterface,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
@@ -176,7 +197,7 @@ def PTOLoadOp : PTO_ScalarOp<"load", [
 
   let arguments = (ins
     PTO_BufferLikeType:$ptr,
-    Index:$offset
+    PTO_ElementOffset:$offset
   );
 
   let results = (outs AnyType:$value);
@@ -188,7 +209,7 @@ def PTOLoadOp : PTO_ScalarOp<"load", [
   }];
 
   let assemblyFormat = [{
-    $ptr `[` $offset `]` attr-dict `:` type($ptr) `->` type($value)
+    $ptr `[` $offset `]` attr-dict `:` type($ptr) `,` type($offset) `->` type($value)
   }];
 }
 
@@ -200,7 +221,7 @@ def PTOStoreOp : PTO_ScalarOp<"store", [
 
   let arguments = (ins
     PTO_BufferLikeType:$ptr,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     AnyType:$value
   );
 
@@ -213,7 +234,7 @@ def PTOStoreOp : PTO_ScalarOp<"store", [
   }];
 
   let assemblyFormat = [{
-    $value `,` $ptr `[` $offset `]` attr-dict `:` type($ptr) `,` type($value)
+    $value `,` $ptr `[` $offset `]` attr-dict `:` type($ptr) `,` type($offset) `,` type($value)
   }];
 }
 
@@ -239,7 +260,7 @@ def PTOLdgOp : PTO_SimtOp<"ldg", [
 
   let arguments = (ins
     PTO_BufferType:$ptr,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     OptionalAttr<PTO_L1CacheAttr>:$l1cache,
     OptionalAttr<PTO_LdL2CacheAttr>:$l2cache
   );
@@ -250,7 +271,7 @@ def PTOLdgOp : PTO_SimtOp<"ldg", [
 
   let assemblyFormat = [{
     $ptr `[` $offset `]` custom<L1Cache>($l1cache)
-    custom<LdL2Cache>($l2cache) attr-dict `:` type($ptr) `->` type($value)
+    custom<LdL2Cache>($l2cache) attr-dict `:` type($ptr) `,` type($offset) `->` type($value)
   }];
 }
 
@@ -267,7 +288,7 @@ def PTOStgOp : PTO_SimtOp<"stg", [
 
   let arguments = (ins
     PTO_BufferType:$ptr,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     AnyType:$value,
     OptionalAttr<PTO_L1CacheAttr>:$l1cache,
     OptionalAttr<PTO_StL2CacheAttr>:$l2cache
@@ -279,7 +300,7 @@ def PTOStgOp : PTO_SimtOp<"stg", [
 
   let assemblyFormat = [{
     $value `,` $ptr `[` $offset `]` custom<L1Cache>($l1cache)
-    custom<StL2Cache>($l2cache) attr-dict `:` type($ptr) `,` type($value)
+    custom<StL2Cache>($l2cache) attr-dict `:` type($ptr) `,` type($offset) `,` type($value)
   }];
 }
 
@@ -297,7 +318,7 @@ def PTOLdDevOp : PTO_MicroOp<"ld_dev", [
 
   let arguments = (ins
     PTO_BufferType:$ptr,
-    Index:$offset
+    PTO_ElementOffset:$offset
   );
 
   let results = (outs PTO_DevScalarValueType:$value);
@@ -305,7 +326,7 @@ def PTOLdDevOp : PTO_MicroOp<"ld_dev", [
   let hasVerifier = 1;
 
   let assemblyFormat = [{
-    $ptr `[` $offset `]` attr-dict `:` type($ptr) `->` type($value)
+    $ptr `[` $offset `]` attr-dict `:` type($ptr) `,` type($offset) `->` type($value)
   }];
 
   let extraClassDeclaration = [{
@@ -328,7 +349,7 @@ def PTOStDevOp : PTO_MicroOp<"st_dev", [
   let arguments = (ins
     PTO_DevScalarValueType:$value,
     PTO_BufferType:$ptr,
-    Index:$offset
+    PTO_ElementOffset:$offset
   );
 
   let results = (outs);
@@ -336,7 +357,7 @@ def PTOStDevOp : PTO_MicroOp<"st_dev", [
   let hasVerifier = 1;
 
   let assemblyFormat = [{
-    $value `,` $ptr `[` $offset `]` attr-dict `:` type($ptr) `,` type($value)
+    $value `,` $ptr `[` $offset `]` attr-dict `:` type($ptr) `,` type($offset) `,` type($value)
   }];
 
   let extraClassDeclaration = [{
@@ -723,7 +744,32 @@ def PTO_GetLaneMaskLtOp : PTO_DirectSimtNullaryI32PureOp<"get_lanemask_lt">;
 def PTO_GetLaneMaskGeOp : PTO_DirectSimtNullaryI32PureOp<"get_lanemask_ge">;
 def PTO_GetLaneMaskGtOp : PTO_DirectSimtNullaryI32PureOp<"get_lanemask_gt">;
 
-def PTO_VoteAllOp : PTO_SimtOp<"vote_all", [Pure]> {
+// Lane collectives (vote/shuffle/redux) read the warp's implicit active-lane
+// mask: their result is a function of the lanes that participate in the
+// collective at the execution point, not only of their SSA operands. Declaring
+// that read is what keeps them out of cross-block CSE (issue 1740), because a
+// divergent region changes the mask. The effect is deliberately read-only:
+// MLIR CSE still merges duplicate collectives inside one block, where the mask
+// is invariant. The scheduling method below keeps the emission scheduler's view
+// identical to an ordinary SIMT scalar op: the active mask is implicit state
+// with no ordinary memory address, so it cannot alias and needs no ordering
+// edge.
+class PTO_SIMTConvergentOp<string mnemonic, list<Trait> traits = []>
+    : PTO_SimtOp<mnemonic, !listconcat(traits, [
+        DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
+      ])> {
+  let extraClassDeclaration = [{
+    ::mlir::pto::VPTOSchedulingSemantics getVPTOSchedulingSemantics() {
+      ::mlir::pto::VPTOSchedulingSemantics semantics;
+      semantics.schedulingClass = ::mlir::pto::VPTOSchedulingClass::Schedulable;
+      semantics.classificationKnown = true;
+      semantics.memoryBehavior = ::mlir::pto::VPTOMemoryBehavior::None;
+      return semantics;
+    }
+  }];
+}
+
+def PTO_VoteAllOp : PTO_SIMTConvergentOp<"vote_all"> {
   let arguments = (ins I1:$pred);
   let results = (outs I1:$result);
 
@@ -732,7 +778,7 @@ def PTO_VoteAllOp : PTO_SimtOp<"vote_all", [Pure]> {
   }];
 }
 
-def PTO_VoteAnyOp : PTO_SimtOp<"vote_any", [Pure]> {
+def PTO_VoteAnyOp : PTO_SIMTConvergentOp<"vote_any"> {
   let arguments = (ins I1:$pred);
   let results = (outs I1:$result);
 
@@ -741,7 +787,7 @@ def PTO_VoteAnyOp : PTO_SimtOp<"vote_any", [Pure]> {
   }];
 }
 
-def PTO_VoteUniOp : PTO_SimtOp<"vote_uni", [Pure]> {
+def PTO_VoteUniOp : PTO_SIMTConvergentOp<"vote_uni"> {
   let arguments = (ins I1:$pred);
   let results = (outs I1:$result);
 
@@ -750,7 +796,7 @@ def PTO_VoteUniOp : PTO_SimtOp<"vote_uni", [Pure]> {
   }];
 }
 
-def PTO_VoteBallotOp : PTO_SimtOp<"vote_ballot", [Pure]> {
+def PTO_VoteBallotOp : PTO_SIMTConvergentOp<"vote_ballot"> {
   let arguments = (ins I1:$pred);
   let results = (outs I32:$result);
 
@@ -759,11 +805,12 @@ def PTO_VoteBallotOp : PTO_SimtOp<"vote_ballot", [Pure]> {
   }];
 }
 
-def PTO_ShuffleIdxOp : PTO_SimtOp<"shuffle_idx", [Pure, AllTypesMatch<["value", "result"]>]> {
+def PTO_ShuffleIdxOp : PTO_SIMTConvergentOp<"shuffle_idx", [AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins
     PTO_SimtShuffleValueType:$value,
     I32:$index,
-    DefaultValuedAttr<I32Attr, "32">:$width
+    DefaultValuedAttr<I32Attr, "32">:$width,
+    OptionalAttr<I32Attr>:$bound
   );
   let results = (outs PTO_SimtShuffleValueType:$result);
   let hasVerifier = 1;
@@ -772,11 +819,12 @@ def PTO_ShuffleIdxOp : PTO_SimtOp<"shuffle_idx", [Pure, AllTypesMatch<["value", 
   }];
 }
 
-def PTO_ShuffleUpOp : PTO_SimtOp<"shuffle_up", [Pure, AllTypesMatch<["value", "result"]>]> {
+def PTO_ShuffleUpOp : PTO_SIMTConvergentOp<"shuffle_up", [AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins
     PTO_SimtShuffleValueType:$value,
     I32:$offset,
-    DefaultValuedAttr<I32Attr, "32">:$width
+    DefaultValuedAttr<I32Attr, "32">:$width,
+    OptionalAttr<I32Attr>:$bound
   );
   let results = (outs PTO_SimtShuffleValueType:$result);
   let hasVerifier = 1;
@@ -785,11 +833,12 @@ def PTO_ShuffleUpOp : PTO_SimtOp<"shuffle_up", [Pure, AllTypesMatch<["value", "r
   }];
 }
 
-def PTO_ShuffleDownOp : PTO_SimtOp<"shuffle_down", [Pure, AllTypesMatch<["value", "result"]>]> {
+def PTO_ShuffleDownOp : PTO_SIMTConvergentOp<"shuffle_down", [AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins
     PTO_SimtShuffleValueType:$value,
     I32:$offset,
-    DefaultValuedAttr<I32Attr, "32">:$width
+    DefaultValuedAttr<I32Attr, "32">:$width,
+    OptionalAttr<I32Attr>:$bound
   );
   let results = (outs PTO_SimtShuffleValueType:$result);
   let hasVerifier = 1;
@@ -798,11 +847,12 @@ def PTO_ShuffleDownOp : PTO_SimtOp<"shuffle_down", [Pure, AllTypesMatch<["value"
   }];
 }
 
-def PTO_ShuffleBflyOp : PTO_SimtOp<"shuffle_bfly", [Pure, AllTypesMatch<["value", "result"]>]> {
+def PTO_ShuffleBflyOp : PTO_SIMTConvergentOp<"shuffle_bfly", [AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins
     PTO_SimtShuffleValueType:$value,
     I32:$mask,
-    DefaultValuedAttr<I32Attr, "32">:$width
+    DefaultValuedAttr<I32Attr, "32">:$width,
+    OptionalAttr<I32Attr>:$bound
   );
   let results = (outs PTO_SimtShuffleValueType:$result);
   let hasVerifier = 1;
@@ -812,7 +862,7 @@ def PTO_ShuffleBflyOp : PTO_SimtOp<"shuffle_bfly", [Pure, AllTypesMatch<["value"
 }
 
 class PTO_ReduxIntegerOp<string mnemonic>
-    : PTO_SimtOp<mnemonic, [Pure, AllTypesMatch<["value", "result"]>]> {
+    : PTO_SIMTConvergentOp<mnemonic, [AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins I32:$value);
   let results = (outs I32:$result);
   let hasVerifier = 1;
@@ -822,7 +872,7 @@ class PTO_ReduxIntegerOp<string mnemonic>
 }
 
 class PTO_ReduxSignedIntegerOp<string mnemonic>
-    : PTO_SimtOp<mnemonic, [Pure, AllTypesMatch<["value", "result"]>]> {
+    : PTO_SIMTConvergentOp<mnemonic, [AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins I32:$value, PTO_SignednessAttr:$signedness);
   let results = (outs I32:$result);
   let hasVerifier = 1;
@@ -833,7 +883,7 @@ class PTO_ReduxSignedIntegerOp<string mnemonic>
 }
 
 class PTO_ReduxFloatOp<string mnemonic>
-    : PTO_SimtOp<mnemonic, [Pure, AllTypesMatch<["value", "result"]>]> {
+    : PTO_SIMTConvergentOp<mnemonic, [AllTypesMatch<["value", "result"]>]> {
   let arguments = (ins AnyTypeOf<[F16, F32], "floating-point scalar">:$value);
   let results = (outs AnyTypeOf<[F16, F32], "floating-point scalar">:$result);
   let hasVerifier = 1;
@@ -1620,7 +1670,7 @@ def PTO_VldsOp : PTO_VectorMicroOp<"vlds", [
   ]> {
   let arguments = (ins
     PTO_BufferLikeType:$source,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     OptionalAttr<StrAttr>:$dist
   );
 
@@ -1630,7 +1680,7 @@ def PTO_VldsOp : PTO_VectorMicroOp<"vlds", [
   let hasVerifier = 1;
 
   let assemblyFormat = [{
-    $source `[` $offset `]` attr-dict `:` type($source) `->` type($result)
+    $source `[` $offset `]` attr-dict `:` type($source) `,` type($offset) `->` type($result)
     (`,` type($updated_base)^)?
   }];
 }
@@ -1641,7 +1691,7 @@ def PTO_Vldsx2Op : PTO_VectorMicroOp<"vldsx2", [
   ]> {
   let arguments = (ins
     PTO_BufferLikeType:$source,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     StrAttr:$dist
   );
   let results = (outs PTO_VectorType:$low,
@@ -1766,7 +1816,7 @@ def PTO_UvldOp : PTO_VectorMicroOp<"uvld", [
   ]> {
   let arguments = (ins
     PTO_BufferLikeType:$source,
-    Index:$offset
+    PTO_ElementOffset:$offset
   );
 
   let results = (outs PTO_VectorType:$result);
@@ -1774,7 +1824,7 @@ def PTO_UvldOp : PTO_VectorMicroOp<"uvld", [
   let hasVerifier = 1;
 
   let assemblyFormat = [{
-    $source `[` $offset `]` attr-dict `:` type($source) `->` type($result)
+    $source `[` $offset `]` attr-dict `:` type($source) `,` type($offset) `->` type($result)
   }];
 }
 
@@ -2041,13 +2091,17 @@ def PTO_PxorOp : PTO_VectorMicroOp<"pxor", [Pure]> {
   }];
 }
 
-def PTO_PldsOp : PTO_VectorMicroOp<"plds", [
+// A predicate load moves one predicate from UB into a predicate register; a
+// predicate store moves one back. Both take an element offset whose unit (bytes
+// or alignment units) and signedness are fixed by the instruction form, so they
+// share one operand and assembly contract and differ only in their mnemonic.
+class PTO_PredicateLoadOp<string mnemonic> : PTO_VectorMicroOp<mnemonic, [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
     VPTOAddressSemanticsOpInterface
   ]> {
   let arguments = (ins
     PTO_BufferLikeType:$source,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     StrAttr:$dist
   );
   let results = (outs PTO_MaskTypeConstraint:$result,
@@ -2061,34 +2115,14 @@ def PTO_PldsOp : PTO_VectorMicroOp<"plds", [
   }];
 }
 
-def PTO_PldiOp : PTO_VectorMicroOp<"pldi", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
-    VPTOAddressSemanticsOpInterface
-  ]> {
-  let arguments = (ins
-    PTO_BufferLikeType:$source,
-    Index:$offset,
-    StrAttr:$dist
-  );
-  let results = (outs PTO_MaskTypeConstraint:$result,
-                      Optional<PTO_BufferLikeType>:$updated_base);
-
-  let hasVerifier = 1;
-
-  let assemblyFormat = [{
-    $source `[` $offset `]` `,` $dist attr-dict `:` type($source) `,` type($offset) `->` type($result)
-    (`,` type($updated_base)^)?
-  }];
-}
-
-def PTO_PstiOp : PTO_VectorMicroOp<"psti", [
+class PTO_PredicateStoreOp<string mnemonic> : PTO_VectorMicroOp<mnemonic, [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
     VPTOAddressSemanticsOpInterface
   ]> {
   let arguments = (ins
     PTO_MaskTypeConstraint:$value,
     PTO_BufferLikeType:$destination,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     StrAttr:$dist
   );
   let results = (outs Optional<PTO_BufferLikeType>:$updated_base);
@@ -2100,6 +2134,10 @@ def PTO_PstiOp : PTO_VectorMicroOp<"psti", [
     (`->` type($updated_base)^)?
   }];
 }
+
+def PTO_PldsOp : PTO_PredicateLoadOp<"plds">;
+def PTO_PldiOp : PTO_PredicateLoadOp<"pldi">;
+def PTO_PstiOp : PTO_PredicateStoreOp<"psti">;
 
 def PTO_VabsOp : PTO_VectorMicroOp<"vabs", [Pure]> {
   let arguments = (ins
@@ -2648,7 +2686,7 @@ def PTO_VdivOp : PTO_BinaryVecOp<"vdiv"> {
     PTO_VectorType:$rhs,
     PTO_MaskTypeConstraint:$mask,
     DefaultValuedAttr<PTO_DivPrecisionAttr,
-                     "::mlir::pto::DivPrecision::Default">:$precisionType
+                     "::mlir::pto::DivPrecision::Intrinsic">:$precisionType
   );
 }
 def PTO_VmaxOp : PTO_BinaryVecOp<"vmax">;
@@ -3048,7 +3086,7 @@ def PTO_VstsOp : PTO_VectorMicroOp<"vsts", [
   let arguments = (ins
     PTO_VectorType:$value,
     PTO_BufferLikeType:$destination,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     OptionalAttr<StrAttr>:$dist,
     PTO_MaskTypeConstraint:$mask
   );
@@ -3058,7 +3096,7 @@ def PTO_VstsOp : PTO_VectorMicroOp<"vsts", [
   let hasVerifier = 1;
 
   let assemblyFormat = [{
-    $value `,` $destination `[` $offset `]` `,` $mask attr-dict `:` type($value) `,` type($destination) `,` type($mask)
+    $value `,` $destination `[` $offset `]` `,` $mask attr-dict `:` type($value) `,` type($destination) `,` type($offset) `,` type($mask)
     (`->` type($updated_base)^)?
   }];
 }
@@ -3082,26 +3120,8 @@ def PTO_VscatterOp : PTO_VectorMicroOp<"vscatter", [
   }];
 }
 
-def PTO_PstsOp : PTO_VectorMicroOp<"psts", [
-    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
-    VPTOAddressSemanticsOpInterface
-  ]> {
-  let arguments = (ins
-    PTO_MaskTypeConstraint:$value,
-    PTO_BufferLikeType:$destination,
-    Index:$offset,
-    StrAttr:$dist
-  );
+def PTO_PstsOp : PTO_PredicateStoreOp<"psts">;
 
-  let results = (outs Optional<PTO_BufferLikeType>:$updated_base);
-
-  let hasVerifier = 1;
-
-  let assemblyFormat = [{
-    $value `,` $destination `[` $offset `]` `,` $dist attr-dict `:` type($value) `,` type($destination) `,` type($offset)
-    (`->` type($updated_base)^)?
-  }];
-}
 
 def PTO_CopyUbufToGmOp : PTO_MteOp<"copy_ubuf_to_gm", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
@@ -3493,6 +3513,89 @@ def PTO_MteL1L0bOp : PTO_MteOp<"mte_l1_l0b", [
   let hasCustomAssemblyFormat = 1;
 }
 
+// === A5 3D im2col load family (pto.mte_l1_l0a_3d) ===
+def PTO_MteL1L0a3dOp : PTO_MteOp<"mte_l1_l0a_3d", [
+    AttrSizedOperandSegments,
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
+  ]> {
+  let arguments = (ins
+    PTO_BufferLikeType:$source,
+    PTO_BufferLikeType:$destination,
+    I64:$fmap_h,
+    I64:$fmap_w,
+    I64:$filter_h,
+    I64:$filter_w,
+    I64:$channel_size,
+    I64:$stride_h,
+    I64:$stride_w,
+    I64:$dilation_h,
+    I64:$dilation_w,
+    I64:$pad_top,
+    I64:$pad_bottom,
+    I64:$pad_left,
+    I64:$pad_right,
+    I64:$m_start,
+    I64:$k_start,
+    I64:$repeat_time,
+    I64:$repeat_mode,
+    I64:$dst_m_position,
+    Optional<I64>:$repeat_source_stride,
+    Optional<I64>:$dst_stride,
+    DefaultValuedAttr<BoolAttr, "false">:$transpose
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    $source `,` $destination `,`
+    $fmap_h `,` $fmap_w `,` $filter_h `,` $filter_w `,` $channel_size `,`
+    $stride_h `,` $stride_w `,` $dilation_h `,` $dilation_w `,`
+    $pad_top `,` $pad_bottom `,` $pad_left `,` $pad_right `,`
+    $m_start `,` $k_start `,` $repeat_time `,` $repeat_mode `,` $dst_m_position
+    (`,` $repeat_source_stride^ `,` $dst_stride)?
+    attr-dict `:` type($source) `,` type($destination)
+  }];
+}
+
+def PTO_LoadL1L0a3dOp : PTO_MteOp<"load_l1_to_l0a_3d", [
+    DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
+  ]> {
+  let arguments = (ins
+    AnyType:$source,
+    AnyType:$destination,
+    I64:$m_start, I64:$k_start, I64:$m_step, I64:$k_step,
+    I64:$stride_w, I64:$stride_h, I64:$filter_w, I64:$filter_h,
+    I64:$dilation_w, I64:$dilation_h, I64:$channel_size,
+    DefaultValuedAttr<BoolAttr, "false">:$transpose,
+    OptionalAttr<TypeAttr>:$element_type
+  );
+  let results = (outs);
+  let hasVerifier = 1;
+  let assemblyFormat = [{
+    $source `,` $destination `,` $m_start `,` $k_start `,` $m_step `,` $k_step `,`
+    $stride_w `,` $stride_h `,` $filter_w `,` $filter_h `,`
+    $dilation_w `,` $dilation_h `,` $channel_size attr-dict `:`
+    type($source) `,` type($destination)
+  }];
+}
+
+def PTO_SetL3dFmatrixOp : PTO_MicroOp<"set_l3d_fmatrix", []> {
+  let arguments = (ins I64:$config);
+  let results = (outs);
+  let assemblyFormat = [{$config attr-dict}];
+}
+
+def PTO_SetPaddingOp : PTO_MicroOp<"set_padding", []> {
+  let arguments = (ins I64:$config);
+  let results = (outs);
+  let assemblyFormat = [{$config attr-dict}];
+}
+
+def PTO_SetL3dRptOp : PTO_MicroOp<"set_l3d_rpt", []> {
+  let arguments = (ins I64:$config);
+  let results = (outs);
+  let assemblyFormat = [{$config attr-dict}];
+}
+
 def PTO_MteL1L0aMxOp : PTO_MteOp<"mte_l1_l0a_mx", [
     AttrSizedOperandSegments,
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>
@@ -3663,7 +3766,25 @@ def PTO_VselrOp : PTO_VectorMicroOp<"vselr", [Pure]> {
   }];
 }
 
-def PTO_VsqzOp : PTO_UnaryVecOp<"vsqz">;
+// VSQZ writes the implicit hardware register SQZN: VSTUR derives its store
+// length from SQZN. It is therefore NOT a pure operation. Marking it `Pure`
+// lets CSE merge two VSQZ with equal operands into one, which silently feeds
+// two VSTUR from a single SQZN write and drops a stored squeeze (issue 1779).
+// Keep the operand/result/verifier/assembly contract of PTO_UnaryVecOp but
+// carry no [Pure] trait.
+def PTO_VsqzOp : PTO_VectorMicroOp<"vsqz", []> {
+  let arguments = (ins
+    PTO_VectorType:$input,
+    PTO_MaskTypeConstraint:$mask
+  );
+  let results = (outs PTO_VectorType:$result);
+
+  let hasVerifier = 1;
+
+  let assemblyFormat = [{
+    $input `,` $mask attr-dict `:` type($input) `,` type($mask) `->` type($result)
+  }];
+}
 
 def PTO_VusqzOp : PTO_VectorMicroOp<"vusqz", [Pure]> {
   let arguments = (ins
@@ -3933,7 +4054,7 @@ def PTO_Vstsx2Op : PTO_VectorMicroOp<"vstsx2", [
     PTO_VectorType:$low,
     PTO_VectorType:$high,
     PTO_BufferLikeType:$destination,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     StrAttr:$dist,
     PTO_MaskTypeConstraint:$mask
   );

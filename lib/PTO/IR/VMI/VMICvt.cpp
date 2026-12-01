@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "VMIInternal.h"
+#include "PTO/IR/IntegerVcvtContract.h"
 
 using namespace mlir;
 using namespace mlir::pto;
@@ -18,17 +19,72 @@ using namespace mlir::pto;
 // Group 7: SFU verifiers
 //===----------------------------------------------------------------------===//
 
+/// A5 vcvtff only widens a 16-bit source to f32 and an 8-bit source to f32
+/// (plus the packed f4x2 -> bf16x2 pair).  An 8-bit source has no direct f16 or
+/// bf16 form: the hardware reaches it through f32, so reject the pair here
+/// instead of lowering it to a pto.vcvt that the LLVM emitter cannot legalize.
+/// Note that pto.vmi.extf is not another name for pto.vmi.vcvt: the unified
+/// vcvt is the authored op and vmi-lower-unified-to-legacy expands it (the
+/// fp8 -> f16/bf16 pair becomes extf f8 -> f32 plus truncf f32 -> f16/bf16).
+/// extf is the concrete post-expansion op with a one-to-one hardware mapping, so
+/// a pair with no single instruction is out of its domain by construction.
+static bool isSupportedVMIWideningPair(Type srcElem, Type dstElem) {
+  if (pto::isPTOFloat4PackedType(srcElem) && pto::isPTOBF16x2Type(dstElem)) {
+    return true;
+  }
+  unsigned srcBits = pto::getPTOStorageElemBitWidth(srcElem);
+  unsigned dstBits = pto::getPTOStorageElemBitWidth(dstElem);
+  if (srcBits == mlir::pto::kValue16 && dstBits == mlir::pto::kValue32) {
+    return (srcElem.isF16() || srcElem.isBF16()) && dstElem.isF32();
+  }
+  if (srcBits == mlir::pto::kValue8 && dstBits == mlir::pto::kValue32) {
+    return (pto::isPTOFloat8E4M3LikeType(srcElem) ||
+            pto::isPTOFloat8E5M2LikeType(srcElem) ||
+            pto::isPTOHiFloat8Type(srcElem)) &&
+           dstElem.isF32();
+  }
+  return false;
+}
+
+/// Every VMI conversion carries the same optional conversion predicate: an
+/// authored mask must describe the source data layout, because a predicate lane
+/// and a source lane are one lane (verifyMaskMatchesData).  The operand is
+/// optional, so an unmasked cast has nothing to verify.
+template <typename OpTy>
+static LogicalResult verifyConversionMask(OpTy op, VMIVRegType sourceType)
+{
+    Value mask = op.getMask();
+    if (!mask) {
+        return success();
+    }
+    return verifyMaskMatchesData(op.getOperation(), cast<VMIMaskType>(mask.getType()), sourceType);
+}
+
+/// The prologue every VMI cast verifier shares: type the operands, verify an
+/// optional conversion mask against the source layout, and require matching
+/// logical lane counts.
+template <typename OpTy>
+static LogicalResult verifyCastOperands(OpTy op, VMIVRegType& sourceType, VMIVRegType& resultType)
+{
+    sourceType = cast<VMIVRegType>(op.getSource().getType());
+    if (failed(verifyConversionMask(op, sourceType))) {
+        return failure();
+    }
+    resultType = cast<VMIVRegType>(op.getResult().getType());
+    bool hasMatchingLaneCount = sourceType.getElementCount() == resultType.getElementCount();
+    if (!hasMatchingLaneCount) {
+        return op.emitOpError("requires source and result logical lane counts to match");
+    }
+    return success();
+}
+
 LogicalResult VMIExtFOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   Type sourceElementType = sourceType.getElementType();
   Type resultElementType = resultType.getElementType();
-  bool hasMatchingLaneCount =
-      sourceType.getElementCount() == resultType.getElementCount();
-  if (!hasMatchingLaneCount) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
   if (!isVMIFloatLikeType(sourceElementType) ||
       !isVMIFloatLikeType(resultElementType)) {
     return emitOpError(
@@ -44,6 +100,15 @@ LogicalResult VMIExtFOp::verify() {
     return emitOpError(
         "requires result element type to be wider than source element type");
 }
+  if (!isSupportedVMIWideningPair(sourceElementType, resultElementType)) {
+    return emitOpError()
+           << "unsupported fp widening type pair on A5: " << sourceElementType
+           << " -> " << resultElementType
+           << "; A5 vcvtff only widens f16/bf16 -> f32 and float8 -> f32, so an "
+              "8-bit source reaches f16/bf16 through float8 -> f32 followed by "
+              "f32 -> f16/bf16 rather than a single conversion (the unified "
+              "pto.vmi.vcvt expands that pair for you)";
+  }
   return success();
 }
 
@@ -84,16 +149,13 @@ static LogicalResult verifyFPToFPRoundingAndSaturate(
 }
 
 LogicalResult VMITruncFOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   Type sourceElementType = sourceType.getElementType();
   Type resultElementType = resultType.getElementType();
-  auto fpContract =
-      lookupVMIFpToFpContract(sourceElementType, resultElementType);
-  if (sourceType.getElementCount() != resultType.getElementCount()) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+  auto fpContract = lookupVMIFpToFpContract(sourceElementType, resultElementType);
   if (!isVMIFloatLikeType(sourceElementType) ||
       !isVMIFloatLikeType(resultElementType)) {
     return emitOpError(
@@ -153,12 +215,10 @@ static LogicalResult verifyCvtRoundingSat(OpTy op, bool requiresSat,
 }
 
 LogicalResult VMIFPToSIOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
-  if (sourceType.getElementCount() != resultType.getElementCount()) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   if (!isVMIFloatLikeType(sourceType.getElementType())) {
     return emitOpError("requires floating-point-like source element type");
   }
@@ -175,12 +235,10 @@ LogicalResult VMIFPToSIOp::verify() {
 }
 
 LogicalResult VMIFPToUIOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
-  if (sourceType.getElementCount() != resultType.getElementCount()) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   if (!isVMIFloatLikeType(sourceType.getElementType())) {
     return emitOpError("requires floating-point-like source element type");
   }
@@ -198,12 +256,10 @@ LogicalResult VMIFPToUIOp::verify() {
 }
 
 LogicalResult VMISIToFPOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
-  if (sourceType.getElementCount() != resultType.getElementCount()) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   if (!isVMISignedIntegerType(sourceType.getElementType())) {
     return emitOpError("requires signed integer source element type");
   }
@@ -228,14 +284,10 @@ LogicalResult VMISIToFPOp::verify() {
 }
 
 LogicalResult VMIExtSIOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
-  bool hasMatchingLaneCount =
-      sourceType.getElementCount() == resultType.getElementCount();
-  if (!hasMatchingLaneCount) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   bool hasSignedTypes =
       isVMISignedIntegerType(sourceType.getElementType()) &&
       isVMISignedIntegerType(resultType.getElementType());
@@ -252,14 +304,10 @@ LogicalResult VMIExtSIOp::verify() {
 }
 
 LogicalResult VMIExtUIOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
-  bool hasMatchingLaneCount =
-      sourceType.getElementCount() == resultType.getElementCount();
-  if (!hasMatchingLaneCount) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   bool hasUnsignedTypes =
       isVMIUnsignedOrSignlessIntegerType(sourceType.getElementType()) &&
       isVMIUnsignedOrSignlessIntegerType(resultType.getElementType());
@@ -277,12 +325,10 @@ LogicalResult VMIExtUIOp::verify() {
 }
 
 LogicalResult VMITruncIOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
-  if (sourceType.getElementCount() != resultType.getElementCount()) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   if (!isVMIIntegerLikeType(sourceType.getElementType()) ||
       !isVMIIntegerLikeType(resultType.getElementType())) {
     return emitOpError("requires integer source and result element types");
@@ -496,23 +542,15 @@ static LogicalResult verifyCvtSaturateNarrow(
     if (satVal != "SAT" && satVal != "NOSAT") {
       return op.emitOpError("saturate must be 'SAT' or 'NOSAT'");
     }
-    bool signedSource = isa<IntegerType>(srcElem) &&
-                        cast<IntegerType>(srcElem).isSigned();
     bool signedResult = isa<IntegerType>(dstElem) &&
                         cast<IntegerType>(dstElem).isSigned();
-    // Only si32 -> si16 has a native signed int-narrow conversion.  The
-    // narrower signed destinations have no native hardware form, so the
-    // lowering aliases them through the unsigned conversion, which is
-    // bit-pattern equal ONLY under NOSAT (SAT would clamp to
-    // [0, 2^dstBits - 1] instead of the signed range).
-    bool nativeSignedNarrow =
-        srcBits == mlir::pto::kValue32 && dstBits == mlir::pto::kValue16;
-    if (dir == CvtDirection::IntNarrow && satVal == "SAT" &&
-        signedSource && signedResult && !nativeSignedNarrow) {
-      return op.emitOpError(
-          "signed int-narrow to a signed destination does not support "
-          "saturate=\"SAT\" (no native hardware form; only "
-          "saturate=\"NOSAT\" is allowed)");
+    // Signed 8-bit results from wider sources have no native form and can only
+    // preserve their low bits under NOSAT.
+    bool signedByteNarrow = signedResult && dstBits == mlir::pto::kValue8 &&
+                            (srcBits == mlir::pto::kValue16 || srcBits == mlir::pto::kValue32);
+    if (dir == CvtDirection::IntNarrow && satVal == "SAT" && signedByteNarrow) {
+        return op.emitOpError("integer narrowing to a signed 8-bit destination from a wider "
+                              "integer source only supports saturate=\"NOSAT\"");
     }
   } else if (satAttr && dir == CvtDirection::FpNarrow) {
     return op.emitOpError("'saturate' attribute is not valid for this fp-to-fp "
@@ -540,13 +578,30 @@ static LogicalResult verifyCvtSaturate(VMICvtOp op, CvtDirection dir,
                                  satAttr, fpContract);
 }
 
+static LogicalResult verifyIntegerVcvtPair(VMICvtOp op, Type srcElem, Type dstElem,
+                                           unsigned srcBits, unsigned dstBits,
+                                           bool srcInt, bool dstInt)
+{
+    if (!srcInt || !dstInt || srcBits > 32 || dstBits > 32) {
+        return success();
+    }
+    auto sourceInteger = dyn_cast<IntegerType>(srcElem);
+    auto resultInteger = dyn_cast<IntegerType>(dstElem);
+    bool sourceSigned = sourceInteger && sourceInteger.isSigned();
+    bool resultSigned = resultInteger && resultInteger.isSigned();
+    bool supportedPair = lookupIntegerVcvtContract(srcBits, sourceSigned, dstBits, resultSigned) ||
+                         isIntegerVcvtSignedByteAlias(srcBits, dstBits, resultSigned);
+    if (supportedPair) {
+        return success();
+    }
+    return op.emitOpError("unsupported integer vcvt source/result element type pair or saturate mode");
+}
+
 LogicalResult VMICvtOp::verify() {
-  auto sourceType = cast<VMIVRegType>(getSource().getType());
-  auto resultType = cast<VMIVRegType>(getResult().getType());
-  if (sourceType.getElementCount() != resultType.getElementCount()) {
-    return emitOpError(
-        "requires source and result logical lane counts to match");
-  }
+    VMIVRegType sourceType, resultType;
+    if (failed(verifyCastOperands(*this, sourceType, resultType))) {
+        return failure();
+    }
   Type srcElem = sourceType.getElementType();
   Type dstElem = resultType.getElementType();
 unsigned srcBits = getVMIElementBitWidth(srcElem), dstBits = getVMIElementBitWidth(dstElem);
@@ -568,6 +623,9 @@ bool srcInt = isVMIIntegerLikeType(srcElem), dstInt = isVMIIntegerLikeType(dstEl
                                   dir))) {
     return failure();
   }
+    if (failed(verifyIntegerVcvtPair(*this, srcElem, dstElem, srcBits, dstBits, srcInt, dstInt))) {
+        return failure();
+    }
   if (failed(verifyCvtRounding(*this, dir, fpContract))) {
     return failure();
   }

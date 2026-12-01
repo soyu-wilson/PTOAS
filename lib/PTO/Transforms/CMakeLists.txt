@@ -30,6 +30,7 @@ set(_ptoas_vmi_split_units
   VMIToVPTO/VMIToVPTOMemoryInternals.cpp
   VMIToVPTO/VMIToVPTOMaskInternals.cpp
   VMIToVPTO/VMIToVPTODataLayoutInternals.cpp
+  VMIToVPTO/VMIToVPTOMaskLayoutInternals.cpp
   VMIToVPTO/VMIToVPTOUnifiedMaskInternals.cpp
   VMIToVPTO/VMIToVPTOPatternInternals0.cpp
   VMIToVPTO/VMIToVPTOPatternInternals1.cpp
@@ -63,8 +64,8 @@ add_mlir_dialect_library(PTOTransforms
   TileFusion/PTOVexpdifFusion.cpp
   TileFusion/PTOUnrollAfterLoopFusion.cpp
   TileFusion/PTOFlattenFusionRegion.cpp
-  VecScopeMemBar/VecScopeMemoryFootprint.cpp
-  VecScopeMemBar/VecScopeMemBarIR.cpp
+  VecScopeMemBar/VecScopeMemBarOrdering.cpp
+  VecScopeMemBar/VecScopeMemBarVersioning.cpp
   VecScopeMemBar/VecScopeMemBarAnalysis.cpp
   VecScopeMemBar/VecScopeMemBarPlacement.cpp
   VecScopeMemBar/VecScopeMemBarRedundancy.cpp
@@ -80,6 +81,7 @@ add_mlir_dialect_library(PTOTransforms
   VPTO/VPTOCANN900LLVMEmitterMemoryPatterns.cpp
   VPTO/VPTOCANN900LLVMEmitterPacking.cpp
   VPTO/VPTOCANN900LLVMEmitterPipeline.cpp
+  VPTO/LowerUnspecifiedValueOp.cpp
   VPTO/VPTOCANN900LLVMEmitterScalarPatterns.cpp
   VPTO/VPTOCANN900LLVMEmitterTypeHelpers.cpp
   VPTO/VPTOCANN900LLVMEmitterTypePatterns.cpp
@@ -94,6 +96,7 @@ add_mlir_dialect_library(PTOTransforms
   VPTOExpandMadOps.cpp
   VPTO/VPTOExpandAsyncComm.cpp
   VPTO/VPTOExpandWrapperOps.cpp
+  VPTO/VPTOExpandL1L0a3d.cpp
   VPTOOptimizeCtrlState.cpp
   VPTO/VPTOSoftPostUpdate.cpp
   VPTO/VPTOGuardedLICM.cpp
@@ -129,23 +132,42 @@ add_mlir_dialect_library(PTOTransforms
   Passes/PTOUnrollLoopsPass.cpp
   Passes/PTOValidateVMIIR.cpp
   VMI/VMIExpandImplicitEnsureLayouts.cpp
+  VMI/VMIBroadcastGatherCombine.cpp
   VMI/VMIPreAssignmentCombine.cpp
+  VMI/VMIStride2Access.cpp
+  VMI/VMIStride2LoadCombine.cpp
+  VMI/VMIStride2StoreCombine.cpp
+  VMI/VMIFastmathState.cpp
+  VMI/VMIPackedOutputCombine.cpp
   VMI/VMIControlFlowSupport.cpp
   VMI/VMILegalizeArithSelect.cpp
   VMI/VMIMaskGranularityAssignment.cpp
   VMI/VMILowerUnifiedToLegacy.cpp
   VMI/VMINormalizeSignlessIntToUnsigned.cpp
-  VMI/VMILayoutRematerializeWeakProducers.cpp
-  VMI/VMILayoutAssignment.cpp
-  VMI/VMILayoutSpineAnalysis.cpp
-  VMI/VMILayoutFold.cpp
-  VMI/VMILayoutPropagation.cpp
-  VMI/VMILayoutSupport.cpp
-  VMI/VMILayoutSupportAlignment.cpp
-  VMI/VMILayoutSupportBF16.cpp
-  VMI/VMILayoutSupportGroupSlots.cpp
-  VMI/VMILayoutRematerialize.cpp
-  VMI/VMILayoutSinkMaterialization.cpp
+  VMI/Layout/VMILayoutRematerializeWeakProducers.cpp
+  VMI/Layout/VMILayoutStructuralAssignment.cpp
+  VMI/Layout/VMILayoutAssignment.cpp
+  VMI/Layout/VMILayoutSpineAnalysis.cpp
+  VMI/Layout/VMILayoutFold.cpp
+  VMI/Layout/VMILayoutPropagation.cpp
+  VMI/Layout/VMILayoutConflictSolver.cpp
+  VMI/Layout/VMILayoutCostGraph.cpp
+  VMI/Layout/VMILayoutCostOperations.cpp
+  VMI/Layout/VMILayoutCostMaterialization.cpp
+  VMI/Layout/VMILayoutCostModel.cpp
+  VMI/LayoutSupport/VMILayoutSupport.cpp
+  VMI/LayoutSupport/VMILayoutSupportAlignment.cpp
+  VMI/LayoutSupport/VMILayoutSupportBF16.cpp
+  VMI/LayoutSupport/VMILayoutSupportGroupSlots.cpp
+  VMI/Layout/VMILayoutRematerialize.cpp
+  VMI/Layout/VMILayoutSinkMaterialization.cpp
+  VMI/Layout/VMILayoutOpClasses.cpp
+  VMI/Layout/VMILayoutRelations.cpp
+  VMI/Layout/VMILayoutCasts.cpp
+  VMI/Layout/VMILayoutMemory.cpp
+  VMI/Layout/VMILayoutArithmetic.cpp
+  VMI/Layout/VMILayoutPlanner.cpp
+  VMI/Layout/VMILayoutComponentGraph.cpp
   VMIToVPTO/VMIToVPTO.cpp
   ${_ptoas_vmi_split_units}
   VPTO/VPTOStatefulStreamFusion.cpp
@@ -157,6 +179,7 @@ add_mlir_dialect_library(PTOTransforms
   VPTO/PTOInferVPTOVecScope.cpp
 
   InsertSync/PTOInsertSync.cpp
+  InsertSync/DeduplicateSlotSync.cpp
   Passes/PTOInjectBarrierAllSync.cpp
   InsertSync/InsertSyncDebug.cpp
   Passes/PTOMaterializeImplicitTmp.cpp
@@ -273,6 +296,7 @@ add_mlir_dialect_library(PTOTransforms
   Passes/PTOAssignDefaultFrontendPipeIdPass.cpp
   Lowering/PTOLowerFrontendPipeOpsPass.cpp
   Passes/PTOInferValidatePipeInitPass.cpp
+  Passes/PTOMaterializeTileIfResults.cpp
   Passes/PTOResolveBufferSelect.cpp
   Passes/PTOResolveReservedBuffersPass.cpp
   Passes/SlotAffineAnalysis.cpp
@@ -283,10 +307,12 @@ add_mlir_dialect_library(PTOTransforms
   Passes/PTOMaterializeTileOpSections.cpp
   VPTO/VPTONormalizeContainer.cpp
   VPTO/VPTOSplitCVModule.cpp
+  VPTO/VPTOPack4StoreMaskNormalize.cpp
   InsertSync/PTOIRTranslator.cpp
   InsertSync/SyncMacroModel.cpp
   InsertSync/SyncCommon.cpp
   InsertSync/InsertSyncAnalysis.cpp
+  InsertSync/UFTokenModel.cpp
   InsertSync/MemoryDependentAnalyzer.cpp
   InsertSync/MoveSyncState.cpp
   InsertSync/RemoveRedundantSync.cpp
@@ -296,6 +322,7 @@ add_mlir_dialect_library(PTOTransforms
   InsertSync/UnifiedSyncModel.cpp
   InsertSync/PTOUnifiedSync.cpp
   InsertSync/SyncOracleExtract.cpp
+  InsertSync/SyncOracleDeviceId.cpp
   InsertSync/SyncOracleGates.cpp
   BufidSync/BufidSyncPass.cpp
   BufidSync/BufidSyncAnalysis.cpp
@@ -319,6 +346,7 @@ add_mlir_dialect_library(PTOTransforms
   PTOAnalysis
   PTOIR
   MLIRAnalysis
+  MLIRBytecodeWriter
   MLIRIR
   MLIRLLVMDialect
   MLIRPass

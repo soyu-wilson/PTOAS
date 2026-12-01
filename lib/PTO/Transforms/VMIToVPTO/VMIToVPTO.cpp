@@ -11,6 +11,7 @@
 
 #include "PTO/Analysis/PTOAddressAnalysis.h"
 #include "PTO/IR/PTO.h"
+#include "PTO/IR/IntegerVcvtContract.h"
 #include "PTO/IR/PTOTypeUtils.h"
 #include "PTO/IR/VMIUtils.h"
 #include "PTO/IR/VPTOMemoryDist.h"
@@ -46,6 +47,8 @@
 
 #include "../VMI/VMIIndexUtils.h"
 
+#include "PTO/Transforms/VMIFastmathState.h"
+
 namespace mlir {
 namespace pto {
 #define GEN_PASS_DEF_VMITOVPTO
@@ -57,6 +60,7 @@ namespace {
 #include "VMIToVPTOMemoryInternals.cpp"
 #include "VMIToVPTOMaskInternals.cpp"
 #include "VMIToVPTODataLayoutInternals.cpp"
+#include "VMIToVPTOMaskLayoutInternals.cpp"
 #include "VMIToVPTOUnifiedMaskInternals.cpp"
 #include "VMIToVPTOPatternInternals0.cpp"
 #include "VMIToVPTOPatternInternals1.cpp"

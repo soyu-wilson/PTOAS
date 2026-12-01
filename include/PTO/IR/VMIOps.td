@@ -204,10 +204,13 @@ def VMICompressOp : VMI_Op<"compress"> {
 def VMICompressStoreOp : VMI_Op<"compress_store", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI store active source lanes contiguously according to a predicate mask";
   let arguments = (ins VMI_VRegTypeConstraint:$value, PtrOrMemRef:$destination,
-                       Index:$offset, VMI_MaskTypeConstraint:$mask);
+                       PTO_ElementOffset:$offset, VMI_MaskTypeConstraint:$mask);
   let results = (outs);
   let hasVerifier = 1;
-  let assemblyFormat = "$value `,` $destination `[` $offset `]` `,` $mask attr-dict `:` type($value) `,` type($destination) `,` type($mask)";
+  let assemblyFormat = [{
+    $value `,` $destination `[` $offset `]` `,` $mask attr-dict `:`
+    type($value) `,` type($destination) `,` type($offset) `,` type($mask)
+  }];
 }
 
 def VMIReduceAddIOp : VMI_Op<"reduce_addi"> {
@@ -360,73 +363,86 @@ def VMIVchistOp : VMIHistogramOp<"vchist",
 
 def VMIExtFOp : VMI_Op<"extf", [Pure]> {
   let summary = "VMI floating-point elementwise extension";
-  let arguments = (ins VMI_VRegTypeConstraint:$source);
+  let description = [{
+    Widens a floating-point vector.  The optional `mask` operand carries the
+    conversion predicate (a VMI logical mask), so a partially predicated
+    widening does not need to be split into a full conversion plus a select.
+  }];
+  let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMITruncFOp : VMI_Op<"truncf", [Pure]> {
   let summary = "VMI floating-point elementwise truncation";
   let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask,
                    OptionalAttr<StrAttr>:$rounding,
                    OptionalAttr<StrAttr>:$saturate);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMIFPToSIOp : VMI_Op<"fptosi", [Pure]> {
   let summary = "VMI floating-point to signed integer elementwise conversion";
   let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask,
                    OptionalAttr<StrAttr>:$rounding,
                    OptionalAttr<StrAttr>:$saturate);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMIFPToUIOp : VMI_Op<"fptoui", [Pure]> {
   let summary = "VMI floating-point to unsigned integer elementwise conversion";
   let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask,
                    OptionalAttr<StrAttr>:$rounding,
                    OptionalAttr<StrAttr>:$saturate);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMISIToFPOp : VMI_Op<"sitofp", [Pure]> {
   let summary = "VMI signed integer to floating-point elementwise conversion";
-  let arguments = (ins VMI_VRegTypeConstraint:$source);
+  let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMIExtSIOp : VMI_Op<"extsi", [Pure]> {
   let summary = "VMI signed integer elementwise extension";
-  let arguments = (ins VMI_VRegTypeConstraint:$source);
+  let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMIExtUIOp : VMI_Op<"extui", [Pure]> {
   let summary = "VMI unsigned integer elementwise extension";
-  let arguments = (ins VMI_VRegTypeConstraint:$source);
+  let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMITruncIOp : VMI_Op<"trunci", [Pure]> {
   let summary = "VMI saturating integer elementwise truncation";
   let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask,
                    OptionalAttr<StrAttr>:$saturate);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMIBitcastOp : VMI_Op<"bitcast", [Pure]> {
@@ -439,67 +455,82 @@ def VMIBitcastOp : VMI_Op<"bitcast", [Pure]> {
 
 def VMILoadOp : VMI_Op<"load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI logical vector load";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset);
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source `[` $offset `]` attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source `[` $offset `]` attr-dict `:` type($source) `,` type($offset) `->` type($result)";
 }
 
 def VMIDeinterleaveLoadOp : VMI_Op<"deinterleave_load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI two-way logical deinterleave load";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset);
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset);
   let results = (outs VMI_VRegTypeConstraint:$low, VMI_VRegTypeConstraint:$high);
   let hasVerifier = 1;
-  let assemblyFormat = "$source `[` $offset `]` attr-dict `:` type($source) `->` type($low) `,` type($high)";
+  let assemblyFormat = [{
+    $source `[` $offset `]` attr-dict `:` type($source)
+    `,` type($offset) `->` type($low) `,` type($high)
+  }];
 }
 
 def VMIGroupLoadOp : VMI_Op<"group_load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI logical grouped vector load with a row stride between groups";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset, Index:$row_stride,
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset, Index:$row_stride,
                        I64Attr:$num_groups);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source `[` $offset `]` `,` $row_stride attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = [{
+    $source `[` $offset `]` `,` $row_stride attr-dict `:`
+    type($source) `,` type($offset) `->` type($result)
+  }];
 }
 
 def VMIGroupSlotLoadOp : VMI_Op<"group_slot_load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI load one scalar value per logical group into group slots";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset, Index:$source_group_stride,
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset, Index:$source_group_stride,
                        I64Attr:$num_groups);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source `[` $offset `]` `,` $source_group_stride attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = [{
+    $source `[` $offset `]` `,` $source_group_stride attr-dict
+    `:` type($source) `,` type($offset) `->` type($result)
+  }];
 }
 
 def VMIGroupBroadcastLoadOp : VMI_Op<"group_broadcast_load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI load one scalar value per logical group and broadcast it to group lanes";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset, Index:$source_group_stride,
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset, Index:$source_group_stride,
                        I64Attr:$num_groups);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source `[` $offset `]` `,` $source_group_stride attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = [{
+    $source `[` $offset `]` `,` $source_group_stride attr-dict
+    `:` type($source) `,` type($offset) `->` type($result)
+  }];
 }
 
 def VMIStrideLoadOp : VMI_Op<"stride_load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI block-strided vector load";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset,
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset,
                        I16:$block_stride, VMI_MaskTypeConstraint:$mask);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
   let assemblyFormat = [{
     $source `[` $offset `]` `,` $block_stride `,` $mask attr-dict `:`
-    type($source) `,` type($block_stride) `,` type($mask) `->` type($result)
+    type($source) `,` type($offset) `,` type($block_stride) `,` type($mask) `->` type($result)
   }];
 }
 
 def VMIMaskedLoadOp : VMI_Op<"masked_load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI logical masked vector load with passthrough lanes";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset,
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset,
                        VMI_MaskTypeConstraint:$mask,
                        VMI_VRegTypeConstraint:$passthru);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source `[` $offset `]` `,` $mask `,` $passthru attr-dict `:` type($source) `,` type($mask) `,` type($passthru) `->` type($result)";
+  let assemblyFormat = [{
+    $source `[` $offset `]` `,` $mask `,` $passthru attr-dict `:` type($source)
+    `,` type($offset) `,` type($mask) `,` type($passthru) `->` type($result)
+  }];
 }
 
 def VMIGatherOp : VMI_Op<"gather", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
@@ -522,64 +553,84 @@ def VMIGatherOp : VMI_Op<"gather", [DeclareOpInterfaceMethods<MemoryEffectsOpInt
 
 def VMIExpandLoadOp : VMI_Op<"expand_load", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI load a dense active-lane stream into masked logical lanes";
-  let arguments = (ins PtrOrMemRef:$source, Index:$offset,
+  let arguments = (ins PtrOrMemRef:$source, PTO_ElementOffset:$offset,
                        VMI_MaskTypeConstraint:$mask,
                        VMI_VRegTypeConstraint:$passthru);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source `[` $offset `]` `,` $mask `,` $passthru attr-dict `:` type($source) `,` type($mask) `,` type($passthru) `->` type($result)";
+  let assemblyFormat = [{
+    $source `[` $offset `]` `,` $mask `,` $passthru attr-dict `:` type($source)
+    `,` type($offset) `,` type($mask) `,` type($passthru) `->` type($result)
+  }];
 }
 
 def VMIStoreOp : VMI_Op<"store", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI logical vector store";
-  let arguments = (ins VMI_VRegTypeConstraint:$value, PtrOrMemRef:$destination, Index:$offset);
+  let arguments = (ins VMI_VRegTypeConstraint:$value, PtrOrMemRef:$destination, PTO_ElementOffset:$offset);
   let results = (outs);
   let hasVerifier = 1;
-  let assemblyFormat = "$value `,` $destination `[` $offset `]` attr-dict `:` type($value) `,` type($destination)";
+  let assemblyFormat = [{
+    $value `,` $destination `[` $offset `]` attr-dict `:`
+    type($value) `,` type($destination) `,` type($offset)
+  }];
 }
 
 def VMIInterleaveStoreOp : VMI_Op<"interleave_store", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI two-way logical interleave store";
   let arguments = (ins VMI_VRegTypeConstraint:$low, VMI_VRegTypeConstraint:$high,
-                       PtrOrMemRef:$destination, Index:$offset);
+                       PtrOrMemRef:$destination, PTO_ElementOffset:$offset);
   let results = (outs);
   let hasVerifier = 1;
-  let assemblyFormat = "$low `,` $high `,` $destination `[` $offset `]` attr-dict `:` type($low) `,` type($high) `,` type($destination)";
+  let assemblyFormat = [{
+    $low `,` $high `,` $destination `[` $offset `]` attr-dict `:`
+    type($low) `,` type($high) `,` type($destination) `,` type($offset)
+  }];
 }
 
 def VMIGroupStoreOp : VMI_Op<"group_store", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI logical grouped vector store with a row stride between groups";
   let arguments = (ins VMI_VRegTypeConstraint:$value, PtrOrMemRef:$destination,
-                       Index:$offset, Index:$row_stride, I64Attr:$num_groups);
+                       PTO_ElementOffset:$offset, Index:$row_stride, I64Attr:$num_groups);
   let results = (outs);
   let hasVerifier = 1;
-  let assemblyFormat = "$value `,` $destination `[` $offset `]` `,` $row_stride attr-dict `:` type($value) `,` type($destination)";
+  let assemblyFormat = [{
+    $value `,` $destination `[` $offset `]` `,` $row_stride attr-dict
+    `:` type($value) `,` type($destination) `,` type($offset)
+  }];
 }
 
 def VMIMaskedStoreOp : VMI_Op<"masked_store", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI logical masked vector store";
   let arguments = (ins VMI_VRegTypeConstraint:$value, PtrOrMemRef:$destination,
-                       Index:$offset, VMI_MaskTypeConstraint:$mask);
+                       PTO_ElementOffset:$offset, VMI_MaskTypeConstraint:$mask);
   let results = (outs);
   let hasVerifier = 1;
-  let assemblyFormat = "$value `,` $destination `[` $offset `]` `,` $mask attr-dict `:` type($value) `,` type($destination) `,` type($mask)";
+  let assemblyFormat = [{
+    $value `,` $destination `[` $offset `]` `,` $mask attr-dict `:`
+    type($value) `,` type($destination) `,` type($offset) `,` type($mask)
+  }];
 }
 
 def VMIStrideStoreOp : VMI_Op<"stride_store", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI block-strided vector store";
   let arguments = (ins VMI_VRegTypeConstraint:$value, PtrOrMemRef:$destination,
-                       Index:$offset, I16:$block_stride,
+                       PTO_ElementOffset:$offset, I16:$block_stride,
                        VMI_MaskTypeConstraint:$mask);
   let results = (outs);
   let hasVerifier = 1;
   let assemblyFormat = [{
     $value `,` $destination `[` $offset `]` `,` $block_stride `,` $mask attr-dict `:`
-    type($value) `,` type($destination) `,` type($block_stride) `,` type($mask)
+    type($value) `,` type($destination) `,` type($offset) `,` type($block_stride) `,` type($mask)
   }];
 }
 
 def VMIScatterOp : VMI_Op<"scatter", [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
   let summary = "VMI logical masked indexed scatter";
+  let description = [{
+    Indices must be signless or unsigned integers: 16-bit for 8/16-bit
+    values, and 32-bit for 32-bit values. The verifier checks this pairing
+    before layout assignment and lowering, as for `pto.vmi.vscatter`.
+  }];
   let arguments = (ins VMI_VRegTypeConstraint:$value,
                        PtrOrMemRef:$destination,
                        VMI_VRegTypeConstraint:$indices,
@@ -609,6 +660,29 @@ def VMIChannelMergeOp : VMI_Op<"channel_merge"> {
   let arguments = (ins Variadic<VMI_VRegTypeConstraint>:$inputs);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
+}
+
+def VMIDeinterleaveExtfOp : VMI_Op<"deinterleave_extf", [Pure]> {
+  let summary =
+    "Packed widening conversion: F32 extensions of the even and odd lanes of a "
+    "2N-lane BF16 source";
+  let description = [{
+    Splits a 2N-lane BF16 source into the F32 extensions of its even and odd
+    lanes: even[i] = f32(source[2*i]) and odd[i] = f32(source[2*i+1]).
+
+    This is the packed form of the widening conversion. It is equivalent to
+    bitcasting the source to a packed BF16 pair carrier, unzipping each element
+    into its low and high halves, and extending both halves with pto.vmi.vcvt.
+    It neither reads nor moves memory, so layout assignment still selects the
+    physical form: a native packed part conversion (pto.vmi.vcvt with
+    part = "EVEN"/"ODD"), or separated channel widening, with the same logical
+    lane semantics. Like the widening conversion it may canonicalize NaNs; NaN
+    payload bits are not promised.
+  }];
+  let arguments = (ins VMI_VRegTypeConstraint:$source);
+  let results = (outs VMI_VRegTypeConstraint:$even, VMI_VRegTypeConstraint:$odd);
+  let hasVerifier = 1;
+  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($even) `,` type($odd)";
 }
 
 def VMIVUnzipOp : VMI_Op<"vunzip", [Pure]> {
@@ -963,7 +1037,9 @@ def VMIVdivOp : VMI_Op<"vdiv", [Pure]> {
   let summary = "VMI elementwise divide";
   let arguments = (ins VMI_VRegTypeConstraint:$lhs, VMI_VRegTypeConstraint:$rhs,
                        Variadic<VMI_MaskTypeConstraint>:$mask,
-                       OptionalAttr<StrAttr>:$pmode);
+                       OptionalAttr<StrAttr>:$pmode,
+                       DefaultValuedAttr<PTO_DivPrecisionAttr,
+                                        "::mlir::pto::DivPrecision::Intrinsic">:$precisionType);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
   let assemblyFormat = "$lhs `,` $rhs (`,` $mask^)? attr-dict `:` type($lhs) `,` type($rhs) (`,` type($mask)^)? `->` type($result)";
@@ -1392,8 +1468,8 @@ def VMICvtOp : VMI_Op<"vcvt", [Pure]> {
     - fp → fp, |dst| < |src|:  floating-point narrowing   (replaces truncf)
     - fp → int:                 signedness follows the result type
     - int → fp:                 currently requires an explicitly signed source
-    - int → int, |dst| > |src|: integer extension          (replaces extsi/extui)
-    - int → int, |dst| < |src|: integer truncation         (replaces trunci)
+    - int → int, |dst| > |src|: supported VCVTII widening pair
+    - int → int, |dst| < |src|: supported VCVTII narrowing pair
 
     Attributes:
     - `rounding`: rounding mode for fp narrowing and fp-to-integer
@@ -1401,12 +1477,17 @@ def VMICvtOp : VMI_Op<"vcvt", [Pure]> {
       H=half-up, Z=toward-zero; fp-to-integer accepts the hardware modes
       R/A/F/C/Z.
     - `saturate`: "SAT" or "NOSAT"; required for fp narrowing, integer
-      narrowing, and fp-to-int conversion.
+      narrowing, and fp-to-int conversion. Signed 8-bit integer destinations
+      from wider integer sources accept only "NOSAT".
     - `pmode`: predication mode; only "zero" is accepted.
 
     Signless integer element types use unsigned semantics. Thus fp→signless
-    follows the unsigned conversion path, and signless int→int widening uses
-    zero extension. Signed conversion semantics require explicit `siN` types.
+    follows the unsigned conversion path, and signless int→int widening follows
+    the unsigned VCVTII pair. Signed conversion semantics require explicit
+    `siN` types. Integer-to-integer pairs must be supported by VCVTII: in
+    particular, `si16`→`ui32` is supported and clamps negative values to zero;
+    it is not equivalent to zero extension. Unsupported width/sign pairs are
+    rejected.
 
     Example:
     ```mlir
@@ -1416,12 +1497,13 @@ def VMICvtOp : VMI_Op<"vcvt", [Pure]> {
     ```
   }];
   let arguments = (ins VMI_VRegTypeConstraint:$source,
+                   Optional<VMIMaskType>:$mask,
                    OptionalAttr<StrAttr>:$rounding,
                    OptionalAttr<StrAttr>:$saturate,
                    OptionalAttr<StrAttr>:$pmode);
   let results = (outs VMI_VRegTypeConstraint:$result);
   let hasVerifier = 1;
-  let assemblyFormat = "$source attr-dict `:` type($source) `->` type($result)";
+  let assemblyFormat = "$source (`,` $mask^)? attr-dict `:` type($source) (`,` type($mask)^)? `->` type($result)";
 }
 
 def VMIvLoadOp : VMI_Op<"vload",
@@ -1446,7 +1528,7 @@ def VMIvLoadOp : VMI_Op<"vload",
   }];
   let arguments = (ins
     PtrOrMemRef:$source,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     Optional<Index>:$stride,
     Optional<I16>:$block_stride,
     OptionalAttr<I64Attr>:$group,
@@ -1482,7 +1564,7 @@ def VMIvStoreOp : VMI_Op<"vstore",
   let arguments = (ins
     VMI_VRegTypeConstraint:$value,
     PtrOrMemRef:$destination,
-    Index:$offset,
+    PTO_ElementOffset:$offset,
     Optional<Index>:$stride,
     Optional<I16>:$block_stride,
     Variadic<VMI_MaskTypeConstraint>:$mask,
@@ -1501,11 +1583,14 @@ def VMIVsstbOp : VMI_Op<"vsstb",
     block is not written, so the prior destination contents are retained.
   }];
   let arguments = (ins VMI_VRegTypeConstraint:$value,
-                       PtrOrMemRef:$destination, Index:$offset,
+                       PtrOrMemRef:$destination, PTO_ElementOffset:$offset,
                        I16:$block_stride, VMI_MaskTypeConstraint:$mask);
   let results = (outs);
   let hasVerifier = 1;
-  let assemblyFormat = "$value `,` $destination `[` $offset `]` `,` $block_stride `,` $mask attr-dict `:` type($value) `,` type($destination) `,` type($mask)";
+  let assemblyFormat = [{
+    $value `,` $destination `[` $offset `]` `,` $block_stride `,` $mask attr-dict
+    `:` type($value) `,` type($destination) `,` type($offset) `,` type($mask)
+  }];
 }
 
 def VMIVinterpretCastOp : VMI_Op<"vinterpret_cast", [Pure]> {
@@ -1543,7 +1628,7 @@ def VMIVselrOp : VMI_Op<"vselr", [Pure]> {
   }];
 }
 
-def VMIVintlvOp : VMI_Op<"vintlv"> {
+def VMIVintlvOp : VMI_Op<"vintlv", [Pure]> {
   let summary = "VMI interleave two vectors lane-by-lane (Category A: layout-transparent)";
   let arguments = (ins
     VMI_VRegTypeConstraint:$lhs,
@@ -1561,7 +1646,7 @@ def VMIVintlvOp : VMI_Op<"vintlv"> {
   }];
 }
 
-def VMIVdintlvOp : VMI_Op<"vdintlv"> {
+def VMIVdintlvOp : VMI_Op<"vdintlv", [Pure]> {
   let summary = "VMI deinterleave two vectors by even/odd lanes (Category A: layout-transparent)";
   let arguments = (ins
     VMI_VRegTypeConstraint:$lhs,
@@ -1636,9 +1721,14 @@ def VMIVscatterOp : VMI_Op<"vscatter", [DeclareOpInterfaceMethods<MemoryEffectsO
   let summary = "VMI logical masked indexed scatter";
   let description = [{
     Scatters elements to UB memory using an index vector.
+    Offsets must be signless or unsigned integers: 16-bit for 8/16-bit
+    values, and 32-bit for 32-bit values. Mismatched widths are rejected
+    by the verifier before layout assignment and lowering.
     Inactive and padding lanes do not write memory. The direct path supports
     partial contiguous B32/B16 chunks. B8 values and logical b8 masks are
     expanded together to B16 hardware request slots (128 requests per chunk).
+    Duplicate active indices are allowed: when two or more active lanes share an
+    index only one write is guaranteed and the written value is undefined.
     PTODSL requires matching value/index/mask lane counts in
     1/2/4/8/64/128/256; internal IR retains general logical lengths.
 

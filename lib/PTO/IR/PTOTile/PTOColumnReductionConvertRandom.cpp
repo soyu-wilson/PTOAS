@@ -15,9 +15,12 @@ static LogicalResult verifyTColSumArch(TColSumOp op, bool isA5) {
       failed(verifyNDStyleVecTile(op, dstTy, "dst"))) {
     return failure();
   }
-  if (op.getTmp() && !op.getIsBinaryAttr()) {
-    return op.emitOpError("tmp operand requires isBinary attribute");
-  }
+  // tmp is legal with any isBinary value: per the pto-isa TCOLSUM contract a
+  // false isBinary accepts tmp without actively using it, and an absent
+  // attribute defaults to false (DefaultValuedOptionalAttr). Only the
+  // binary-tree capacity checks in verifyTColSumTmp are isBinary-gated, so
+  // both textual spellings -- explicit false and elided/absent -- verify and
+  // round-trip identically.
   if (failed(verifyTColSumTmp(op, srcTy, dstTy))) {
     return failure();
   }
@@ -61,6 +64,11 @@ static bool tcvtIsResolvedSubview(Value value) {
       alloc ? alloc->getAttrOfType<StringAttr>("pto.view_semantics")
             : StringAttr();
   return semantics && semantics.getValue() == "subview";
+}
+
+static bool hasCompactMode(TileBufType tile, pto::CompactMode mode)
+{
+    return tile.getCompactModeI32() == static_cast<int32_t>(mode);
 }
 
 static bool tcvtNeedsTmp(TCvtOp op, Type srcElem, Type dstElem) {
@@ -126,12 +134,153 @@ static LogicalResult verifyTCvtTmp(TCvtOp op, Type srcTy, Type dstTy,
   return success();
 }
 
+// Match the direct A5 ISA path, whose source columns count logical nibbles
+// in C++ but packed bytes in tile_buf. Padding may differ between the tiles;
+// their logical valid regions, rather than physical shapes, must agree.
+// Returns dstIsNZ on success: the shape checks below need it.
+static LogicalResult verifyDirectFp4ToFp8TCvtLayout(TCvtOp op, Type srcTy,
+                                                    Type dstTy, bool &dstNZ) {
+    auto src = cast<pto::TileBufType>(srcTy);
+    auto dst = cast<pto::TileBufType>(dstTy);
+    bool srcRowMajor = isRowMajorTileBuf(srcTy);
+    bool srcNoneBox = src.getSLayoutValueI32() ==
+            static_cast<int32_t>(pto::SLayout::NoneBox);
+    if (!srcRowMajor || !srcNoneBox ||
+            !hasCompactMode(src, pto::CompactMode::Null)) {
+        return op.emitOpError(
+            "expects direct FP4/FP8 src to use ND layout with compact=null");
+    }
+    bool dstND =
+            isRowMajorTileBuf(dstTy) &&
+            dst.getSLayoutValueI32() ==
+                    static_cast<int32_t>(pto::SLayout::NoneBox);
+    dstNZ = isColMajorTileBuf(dstTy) &&
+            dst.getSLayoutValueI32() ==
+                    static_cast<int32_t>(pto::SLayout::RowMajor) &&
+            dst.getSFractalSizeI32() == mlir::pto::kValue512;
+    if (!dstND && !dstNZ) {
+        return op.emitOpError("expects direct FP4/FP8 dst to use ND or "
+            "standard 512-byte NZ layout");
+    }
+    if (hasCompactMode(dst, pto::CompactMode::Null)) {
+        return success();
+    }
+    bool nzNormal = hasCompactMode(dst, pto::CompactMode::Normal);
+    bool nzRowPlusOne = hasCompactMode(dst, pto::CompactMode::RowPlusOne);
+    if (!dstNZ || !(nzNormal || nzRowPlusOne)) {
+        return op.emitOpError("expects direct FP4/FP8 dst compact=null, or "
+            "compact=normal/row_plus_one for NZ");
+    }
+    return success();
+}
+
+// ISA limits for this path: byte offsets are signed 32-bit, the VF loop
+// counters are 16-bit, one vector register holds kVecRegBytes packed bytes,
+// and a source row covers whole registers' worth of packed FP4 bytes.
+static LogicalResult verifyDirectFp4ToFp8TCvtShape(TCvtOp op, TileBufType src,
+                                                   TileBufType dst, bool dstNZ) {
+    auto srcShape = src.getShape();
+    auto dstShape = dst.getShape();
+    constexpr int64_t maxOffset = 0x7FFFFFFF;
+    constexpr int64_t maxVFCount = 0xFFFF;
+    constexpr int64_t vecRegBytes = mlir::pto::kValue256;
+    constexpr int64_t srcPackedColAlign = mlir::pto::kValue32;
+    for (auto shape : {srcShape, dstShape}) {
+        if (llvm::any_of(shape, [](int64_t dim) {
+                return dim <= 0 || dim > maxOffset;
+            })) {
+            return op.emitOpError(
+                "expects direct FP4/FP8 physical dimensions to be static "
+                "positive signed 32-bit integers");
+        }
+    }
+    // Check before doubling packed columns or multiplying dimensions.
+    if (srcShape[1] > maxOffset / mlir::pto::kValue2 ||
+            srcShape[0] > maxOffset / srcShape[1] ||
+            dstShape[0] > maxOffset / dstShape[1]) {
+        return op.emitOpError("expects direct FP4/FP8 logical columns and "
+            "byte offsets to fit signed 32 bits");
+    }
+    if (srcShape[1] % srcPackedColAlign != 0) {
+        return op.emitOpError("expects direct FP4/FP8 src rows to have a "
+            "multiple of 64 logical columns (32 packed bytes)");
+    }
+    if (dstNZ && (dstShape[0] % mlir::pto::kValue16 != 0 ||
+            dstShape[0] > maxVFCount)) {
+        return op.emitOpError("expects direct FP4/FP8 NZ physical rows to be "
+            "a multiple of 16 and fit a 16-bit block stride");
+    }
+    // RowPlusOne changes physical capacity, not logical Rows/Cols. The
+    // ordinary dense bounds above do not prove that the padded panel pitch
+    // and scatter byte offsets fit; PlanMemory already reserves the padded
+    // envelope ((Cols - 1) * (Rows + 1) + Rows bytes) rounded to the local
+    // 256-byte boundary.
+    bool pitchOverflow = dstShape[0] + 1 > maxVFCount;
+    bool bytesOverflow = dstShape[0] + 1 > maxOffset / dstShape[1];
+    bool rowPlusOne = hasCompactMode(dst, pto::CompactMode::RowPlusOne);
+    if (rowPlusOne && (pitchOverflow || bytesOverflow)) {
+        return op.emitOpError("expects direct FP4/FP8 row_plus_one padded "
+            "stride and byte offsets to fit supported bounds");
+    }
+    int64_t vfRowCount = std::min(srcShape[0], dstShape[0]);
+    if (vfRowCount > maxVFCount ||
+            srcShape[1] / vecRegBytes > maxVFCount) {
+        return op.emitOpError("expects direct FP4/FP8 VF row and source "
+            "register counts to fit 16 bits");
+    }
+    return success();
+}
+
+static LogicalResult verifyDirectFp4ToFp8TCvt(TCvtOp op, Type srcTy, Type dstTy) {
+  auto src = cast<pto::TileBufType>(srcTy);
+  auto dst = cast<pto::TileBufType>(dstTy);
+  if (failed(verifyTileBufInVec(op, srcTy, "src", /*allowLowPrecision=*/true)) ||
+      failed(verifyTileBufInVec(op, dstTy, "dst", /*allowLowPrecision=*/true))) {
+    return failure();
+  }
+  bool dstNZ = false;
+  if (failed(verifyDirectFp4ToFp8TCvtLayout(op, srcTy, dstTy, dstNZ))) {
+    return failure();
+  }
+  if (failed(verifyDirectFp4ToFp8TCvtShape(op, src, dst, dstNZ))) {
+    return failure();
+  }
+  if (failed(verifyTileBufLayoutConstraints(op, srcTy, "src")) ||
+      failed(verifyTileBufLayoutConstraints(op, dstTy, "dst"))) {
+    return failure();
+  }
+  auto srcValid = src.getValidShape();
+  auto dstValid = dst.getValidShape();
+  if (srcValid[1] == ShapedType::kDynamic || dstValid[1] == ShapedType::kDynamic) {
+    return op.emitOpError("expects direct FP4/FP8 packed-axis valid columns to be static");
+  }
+  if (failed(verifyTileBufSameLogicalExtent(op, srcTy, dstTy, "src", "dst",
+                                            /*compareValidShape=*/true))) {
+    return failure();
+  }
+  if (op.getTmp()) {
+    return verifyVecTileCommon(op, op.getTmp().getType(), "tmp");
+  }
+  return success();
+}
+
 llvm::LogicalResult mlir::pto::TCvtOp::verify() {
   Type srcTy = getSrc().getType();
   Type dstTy = getDst().getType();
   if (failed(verifyTileBufCommon(*this, srcTy, "src", /*allowLowPrecision=*/true)) ||
       failed(verifyTileBufCommon(*this, dstTy, "dst", /*allowLowPrecision=*/true))) {
     return failure();
+  }
+  Type srcElem = getElemTy(srcTy);
+  Type dstElem = getElemTy(dstTy);
+  if (isA5DirectFp4ToFp8TCvtPair(srcElem, dstElem)) {
+    auto verifyA2A3 = [this]() -> LogicalResult {
+      return emitOpError("expects A2/A3 tcvt low-precision element types to be unsupported");
+    };
+    auto verifyA5 = [this, srcTy, dstTy]() -> LogicalResult {
+      return verifyDirectFp4ToFp8TCvt(*this, srcTy, dstTy);
+    };
+    return dispatchVerifierByArch(getOperation(), verifyA2A3, verifyA5);
   }
   // A resolved subview keeps its parent's physical shape so the generated
   // Tile retains the parent stride. Its valid shape is the logical tcvt
@@ -145,8 +294,6 @@ llvm::LogicalResult mlir::pto::TCvtOp::verify() {
                                             /*compareValidShape=*/true))) {
     return failure();
   }
-  Type srcElem = getElemTy(srcTy);
-  Type dstElem = getElemTy(dstTy);
   auto verifyA2A3 = [this, &srcTy, &dstTy, &srcElem, &dstElem]() -> LogicalResult {
     if (isPTOLowPrecisionType(srcElem) || isPTOLowPrecisionType(dstElem)) {
       return emitOpError("expects A2/A3 tcvt low-precision element types to be unsupported");

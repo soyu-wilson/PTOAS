@@ -24,23 +24,18 @@ constexpr unsigned kPairResultCount = 2;
 /// access.  One physical chunk is one 256B carrier, so the first 32B block of
 /// chunk `n` is `8 * block_stride` blocks past the first block of chunk
 /// `n - 1`, i.e. `block_stride * lanesPerPart` elements.  The product stays in
-/// index arithmetic so that a dynamic block_stride cannot overflow the 16-bit
-/// hardware control word.
+/// the offset's own type so that a dynamic block_stride cannot overflow the
+/// 16-bit hardware control word, and so that an integer offset is never widened
+/// to index just to compute the advance.
 static Value createStrideChunkOffset(Location loc, Value baseOffset,
                                      Value blockStride, int64_t chunk,
                                      int64_t lanesPerPart,
                                      OneToNPatternRewriter &rewriter) {
-  if (chunk == 0) {
-    return baseOffset;
-  }
-  Value stride =
-      rewriter.create<arith::IndexCastOp>(loc, rewriter.getIndexType(),
-                                          blockStride);
-  Value chunkAdvance = rewriter.create<arith::ConstantIndexOp>(
-      loc, chunk * lanesPerPart);
-  Value advance =
-      rewriter.create<arith::MulIOp>(loc, stride, chunkAdvance).getResult();
-  return rewriter.create<arith::AddIOp>(loc, baseOffset, advance).getResult();
+    if (chunk == 0) {
+        return baseOffset;
+    }
+    return addScaledStrideToElementOffset(loc, baseOffset, blockStride,
+        chunk * lanesPerPart, rewriter);
 }
 
 struct OneToNVMIStrideLoadOpPattern
@@ -737,6 +732,8 @@ public:
   }
 };
 
+#include "VMIToVPTOInterleaveInternals.cpp"
+
 template <typename SourceOp, typename TargetOp>
 struct OneToNVMIInterleaveOpPattern : OneToNOpConversionPattern<SourceOp> {
   using OneToNOpConversionPattern<SourceOp>::OneToNOpConversionPattern;
@@ -876,6 +873,110 @@ private:
     return *zeroCopyPlan;
   }
 
+  bool hasStaticAllActiveMask(SourceOp op) const {
+    auto lhsType = cast<VMIVRegType>(op.getLhs().getType());
+    return isStaticAllActiveMask(op.getMask(), lhsType.getElementCount());
+  }
+
+  // The hardware interleave/deinterleave ops carry no predicate operand.  Convert
+  // the VMI mask to each result layout, then select the lowered result against
+  // a zero vector so inactive lanes are zero in both outputs.
+  FailureOr<SmallVector<Value>> convertInterleaveMaskParts(
+      SourceOp op, ValueRange maskParts, ArrayRef<Type> resultTypes,
+      VMILayoutAttr resultLayout, VMILayoutAttr maskLayout,
+      OneToNPatternRewriter &rewriter) const {
+    SmallVector<Type> maskTypes;
+    maskTypes.reserve(resultTypes.size());
+    for (Type resultType : resultTypes) {
+      auto vregType = dyn_cast<VRegType>(resultType);
+      if (!vregType) {
+        return rewriter.notifyMatchFailure(
+            op, "interleave result mask requires a physical vreg part");
+      }
+      FailureOr<MaskType> maskType =
+          getMaskTypeForVReg(vregType, rewriter.getContext());
+      if (failed(maskType)) {
+        return rewriter.notifyMatchFailure(
+            op, "failed to derive interleave result mask type");
+      }
+      maskTypes.push_back(*maskType);
+    }
+    auto sourceMaskType = cast<VMIMaskType>(op.getMask().getType());
+    auto resultMaskType = VMIMaskType::get(
+        rewriter.getContext(), sourceMaskType.getElementCount(),
+        sourceMaskType.getGranularity(), resultLayout);
+    FailureOr<std::optional<SmallVector<Value>>> converted =
+        materializeMaskGranularityCastLayoutFallback(
+            op.getOperation(), sourceMaskType, resultMaskType, maskParts,
+            maskTypes, maskLayout, resultLayout, rewriter);
+    if (failed(converted) || !converted->has_value()) {
+      return rewriter.notifyMatchFailure(
+          op, "failed to materialize interleave result mask layout");
+    }
+    return std::move(**converted);
+  }
+
+  LogicalResult zeroInactivePart(SourceOp op, Value &result, Value mask,
+                                 Type resultType,
+                                 OneToNPatternRewriter &rewriter) const {
+    auto vregType = dyn_cast<VRegType>(resultType);
+    if (!vregType) {
+      return rewriter.notifyMatchFailure(
+          op, "interleave result mask requires a physical vreg part");
+    }
+    FailureOr<Value> zero = createZeroVector(op.getLoc(), vregType, rewriter);
+    if (failed(zero)) {
+      return rewriter.notifyMatchFailure(
+          op, "failed to materialize interleave zero vector");
+    }
+    result =
+        rewriter.create<VselOp>(op.getLoc(), vregType, result, *zero, mask);
+    return success();
+  }
+
+  LogicalResult zeroInactiveResults(SourceOp op,
+                                    SmallVectorImpl<Value> &results,
+                                    ArrayRef<Type> lowTypes,
+                                    ArrayRef<Type> highTypes,
+                                    ValueRange maskParts,
+                                    const VMIInterleaveLayoutFact &fact,
+                                    OneToNPatternRewriter &rewriter) const {
+    if (hasStaticAllActiveMask(op) || maskParts.empty()) {
+      return success();
+    }
+    const size_t lowCount = lowTypes.size();
+    const size_t highCount = highTypes.size();
+    bool invalidArity = results.size() != lowCount + highCount;
+    if (invalidArity) {
+      return rewriter.notifyMatchFailure(
+          op, "interleave result arity mismatch");
+    }
+    FailureOr<SmallVector<Value>> lowMasks = convertInterleaveMaskParts(
+        op, maskParts, lowTypes, fact.lowLayout, fact.maskLayout, rewriter);
+    FailureOr<SmallVector<Value>> highMasks = convertInterleaveMaskParts(
+        op, maskParts, highTypes, fact.highLayout, fact.maskLayout, rewriter);
+    bool invalidMasks = failed(lowMasks) || failed(highMasks) ||
+                        lowMasks->size() != lowCount ||
+                        highMasks->size() != highCount;
+    if (invalidMasks) {
+      return rewriter.notifyMatchFailure(
+          op, "failed to materialize interleave result predicates");
+    }
+    for (size_t i = 0; i < lowCount; ++i) {
+      if (failed(zeroInactivePart(op, results[i], (*lowMasks)[i], lowTypes[i],
+                                  rewriter))) {
+        return failure();
+      }
+    }
+    for (size_t i = 0; i < highCount; ++i) {
+      if (failed(zeroInactivePart(op, results[lowCount + i], (*highMasks)[i],
+                                  highTypes[i], rewriter))) {
+        return failure();
+      }
+    }
+    return success();
+  }
+
   LogicalResult lowerInterleaveByLayout(
       SourceOp op, OneToNPatternRewriter &rewriter, ValueRange lhsParts,
       ValueRange rhsParts, ValueRange maskParts, ArrayRef<Type> lowTypes,
@@ -888,16 +989,21 @@ private:
     }
     if (plan->kind == InterleaveLoweringKind::LaneStride) {
       return lowerLaneStrideInterleave(op, rewriter, lhsParts, rhsParts,
-                                       lowTypes, highTypes, elementType, fact);
+                                       maskParts, lowTypes, highTypes,
+                                       elementType, fact);
     }
     if (plan->kind == InterleaveLoweringKind::Contiguous) {
       return lowerContiguous(op, rewriter, lhsParts, rhsParts, maskParts,
-                             lowTypes, highTypes);
+                             lowTypes, highTypes, fact);
     }
     FailureOr<SmallVector<Value>> results = materializeZeroCopyResults(
         op, lhsParts, rhsParts, lowTypes, highTypes, plan->inputFactor,
         plan->outputFactor, plan->zeroCopyVintlv, rewriter);
     if (failed(results)) {
+      return failure();
+    }
+    if (failed(zeroInactiveResults(op, *results, lowTypes, highTypes,
+                                   maskParts, fact, rewriter))) {
       return failure();
     }
     replaceOpWithFlatConvertedValues(rewriter, op, *results,
@@ -907,8 +1013,9 @@ private:
 
   LogicalResult lowerLaneStrideInterleave(
       SourceOp op, OneToNPatternRewriter &rewriter, ValueRange lhsParts,
-      ValueRange rhsParts, TypeRange lowTypes, TypeRange highTypes,
-      Type elementType, const VMIInterleaveLayoutFact &fact) const {
+      ValueRange rhsParts, ValueRange maskParts, ArrayRef<Type> lowTypes,
+      ArrayRef<Type> highTypes, Type elementType,
+      const VMIInterleaveLayoutFact &fact) const {
     bool invalidArity = lhsParts.size() != 1 || rhsParts.size() != 1 ||
                         lowTypes.size() != 1 || highTypes.size() != 1;
     if (invalidArity) {
@@ -934,6 +1041,10 @@ private:
       return failure();
     }
     SmallVector<Value, kPairResultCount> results = {pair->first, pair->second};
+    if (failed(zeroInactiveResults(op, results, lowTypes, highTypes,
+                                   maskParts, fact, rewriter))) {
+      return failure();
+    }
     return lowerBinaryPhysicalResults(op, results, rewriter,
                                       *this->getTypeConverter());
   }
@@ -1038,7 +1149,8 @@ private:
   LogicalResult lowerContiguous(
       SourceOp op, OneToNPatternRewriter &rewriter, ValueRange lhsParts,
       ValueRange rhsParts, ValueRange maskParts, ArrayRef<Type> lowTypes,
-      ArrayRef<Type> highTypes) const {
+      ArrayRef<Type> highTypes,
+      const VMIInterleaveLayoutFact &fact) const {
     bool singleChunk = lhsParts.size() == 1 && rhsParts.size() == 1 &&
                        lowTypes.size() == 1 && highTypes.size() == 1;
     if (!singleChunk) {
@@ -1065,6 +1177,14 @@ private:
         rhsParts.front());
     SmallVector<Value, kPairResultCount> results = {interleave.getLow(),
                                                    interleave.getHigh()};
+    if (failed(ShortInterleaveRepacker<SourceOp>().repackShortResults(
+        op, results, rewriter))) {
+      return failure();
+    }
+    if (failed(zeroInactiveResults(op, results, lowTypes, highTypes,
+                                   maskParts, fact, rewriter))) {
+      return failure();
+    }
     return lowerBinaryPhysicalResults(op, results, rewriter,
                                       *this->getTypeConverter());
   }
@@ -1174,17 +1294,11 @@ private:
                                       *this->getTypeConverter());
   }
 
-  LogicalResult lowerF16(VMIVexpdifOp op, ValueRange xParts,
-                         ValueRange maxParts, ValueRange maskParts,
-                         ArrayRef<Type> resultTypes,
-                         OneToNPatternRewriter &rewriter) const {
-    const bool invalidArity =
-        resultTypes.size() != kInterleaveFactor * xParts.size();
-    if (invalidArity) {
-      return rewriter.notifyMatchFailure(
-          op, "f16 vexpdif requires EVEN/ODD f32 result parts");
-    }
-
+  LogicalResult lowerF16Interleaved(VMIVexpdifOp op, ValueRange xParts,
+                                    ValueRange maxParts,
+                                    ValueRange maskParts,
+                                    ArrayRef<Type> resultTypes,
+                                    OneToNPatternRewriter &rewriter) const {
     static constexpr StringRef kParts[] = {"EVEN", "ODD"};
     SmallVector<Value> results;
     results.reserve(resultTypes.size());
@@ -1192,7 +1306,8 @@ private:
       for (auto [chunkIndex, x] : llvm::enumerate(xParts)) {
         Value max = maxParts[chunkIndex];
         Value mask = maskParts[chunkIndex];
-        Type resultType = resultTypes[partIndex * xParts.size() + chunkIndex];
+        Type resultType =
+            resultTypes[partIndex * xParts.size() + chunkIndex];
         FailureOr<Value> result =
             lowerF16Part(op, x, max, mask, resultType, part, rewriter);
         if (failed(result)) {
@@ -1203,6 +1318,63 @@ private:
     }
     return replacePhysicalResults(rewriter, op, results,
                                   *this->getTypeConverter());
+  }
+
+  LogicalResult lowerF16Merged(VMIVexpdifOp op, ValueRange xParts,
+                               ValueRange maxParts, ValueRange maskParts,
+                               ArrayRef<Type> resultTypes,
+                               OneToNPatternRewriter &rewriter) const {
+    static constexpr StringRef kParts[] = {"EVEN", "ODD"};
+    SmallVector<Value> halfParts;
+    halfParts.reserve(kInterleaveFactor * xParts.size());
+    for (StringRef part : kParts) {
+      for (auto [chunkIndex, x] : llvm::enumerate(xParts)) {
+        Value max = maxParts[chunkIndex];
+        Value mask = maskParts[chunkIndex];
+        Type resultType = resultTypes[chunkIndex];
+        FailureOr<Value> half =
+            lowerF16Part(op, x, max, mask, resultType, part, rewriter);
+        if (failed(half)) {
+          return failure();
+        }
+        halfParts.push_back(*half);
+      }
+    }
+    FailureOr<SmallVector<Value>> merged = materializeDeinterleaved2ToContiguous(
+        op, halfParts, resultTypes, rewriter);
+    if (failed(merged)) {
+      return failure();
+    }
+    return replacePhysicalResults(rewriter, op, *merged,
+                                  *this->getTypeConverter());
+  }
+
+  LogicalResult lowerF16(VMIVexpdifOp op, ValueRange xParts,
+                         ValueRange maxParts, ValueRange maskParts,
+                         ArrayRef<Type> resultTypes,
+                         OneToNPatternRewriter &rewriter) const {
+    // From one full f16 physical part up, the interleave relation maps every
+    // source part to EVEN/ODD f32 result parts.
+    const bool hasInterleaveArity =
+        resultTypes.size() == kInterleaveFactor * xParts.size();
+    if (hasInterleaveArity) {
+      return lowerF16Interleaved(op, xParts, maxParts, maskParts, resultTypes,
+                                 rewriter);
+    }
+    // Below one full f16 physical part the merged contiguous relation keeps
+    // one result part per source part: compute the EVEN and ODD halves on
+    // the same packed source part and merge them back with vintlv, whose low
+    // output interleaves the two low halves, which is exactly the contiguous
+    // result part. The b16 mask covers the whole physical part, so the
+    // inactive upper lanes read back as the pmode zero value and only feed
+    // the discarded high output.
+    const bool hasContiguousArity = resultTypes.size() == xParts.size();
+    if (hasContiguousArity) {
+      return lowerF16Merged(op, xParts, maxParts, maskParts, resultTypes,
+                            rewriter);
+    }
+    return rewriter.notifyMatchFailure(
+        op, "f16 vexpdif requires EVEN/ODD f32 result parts");
   }
 
   LogicalResult lowerBySourceElementType(
@@ -1880,44 +2052,44 @@ struct OneToNVMIReduceAddFOpPattern
 };
 
 enum class GroupReduceLoweringPlan {
-  CompactMaskedRows,
-  OneBlockVcgadd,
-  TwoBlockDeinterleaved2VcgaddVadd,
-  FourBlockDeinterleaved4VcgaddTree,
-  FullDeinterleaved2VcaddRows,
-  ContiguousVcaddRows,
+    CompactMaskedRows,
+    OneBlockVcgadd,
+    TwoBlockDeinterleaved2VcgaddVadd,
+    FourBlockDeinterleaved4VcgaddTree,
+    FullDeinterleavedVcaddRows,
+    ContiguousVcaddRows,
 };
 
 FailureOr<GroupReduceLoweringPlan> classifyGroupReduceLoweringPlan(
-    VMIGroupReduceKind kind, VMIVRegType sourceType, VMIMaskType maskType,
-    VMIVRegType resultType, int64_t numGroups, std::string *reason = nullptr) {
-  VMILayoutSupport supports;
-  FailureOr<VMIGroupReduceLayoutFact> fact =
-      supports.getGroupReduceLayoutFactForLayouts(
-          kind, sourceType, maskType, resultType, numGroups, reason);
-  if (failed(fact)) {
-    return failure();
-  }
-
-  switch (fact->blockClass) {
-  case VMIGroupBlockClass::Compact:
-    return GroupReduceLoweringPlan::CompactMaskedRows;
-  case VMIGroupBlockClass::QuarterBlock:
-  case VMIGroupBlockClass::HalfBlock:
-  case VMIGroupBlockClass::OneBlock:
-    return GroupReduceLoweringPlan::OneBlockVcgadd;
-  case VMIGroupBlockClass::TwoBlock:
-    return GroupReduceLoweringPlan::TwoBlockDeinterleaved2VcgaddVadd;
-  case VMIGroupBlockClass::FourBlock:
-    return GroupReduceLoweringPlan::FourBlockDeinterleaved4VcgaddTree;
-  case VMIGroupBlockClass::FullPartMultiple:
-    bool deinterleavedSource =
-        fact->sourceLayout && fact->sourceLayout.isDeinterleaved() &&
-        fact->sourceLayout.getFactor() == kInterleaveFactor;
-    if (deinterleavedSource) {
-      return GroupReduceLoweringPlan::FullDeinterleaved2VcaddRows;
+    VMIGroupReduceKind kind, VMIVRegType sourceType, VMIMaskType maskType, VMIVRegType resultType, int64_t numGroups,
+    std::string* reason = nullptr)
+{
+    VMILayoutSupport supports;
+    FailureOr<VMIGroupReduceLayoutFact> fact =
+        supports.getGroupReduceLayoutFactForLayouts(kind, sourceType, maskType, resultType, numGroups, reason);
+    if (failed(fact)) {
+        return failure();
     }
-    return GroupReduceLoweringPlan::ContiguousVcaddRows;
-  }
-  llvm_unreachable("unknown group block class");
+
+    switch (fact->blockClass) {
+        case VMIGroupBlockClass::Compact:
+            return GroupReduceLoweringPlan::CompactMaskedRows;
+        case VMIGroupBlockClass::QuarterBlock:
+        case VMIGroupBlockClass::HalfBlock:
+        case VMIGroupBlockClass::OneBlock:
+            return GroupReduceLoweringPlan::OneBlockVcgadd;
+        case VMIGroupBlockClass::TwoBlock:
+            return GroupReduceLoweringPlan::TwoBlockDeinterleaved2VcgaddVadd;
+        case VMIGroupBlockClass::FourBlock:
+            return GroupReduceLoweringPlan::FourBlockDeinterleaved4VcgaddTree;
+        case VMIGroupBlockClass::FullPartMultiple:
+            bool deinterleavedSource = fact->sourceLayout && fact->sourceLayout.isDeinterleaved() &&
+                                       (fact->sourceLayout.getFactor() == kInterleaveFactor ||
+                                        fact->sourceLayout.getFactor() == kDeintFactor4);
+            if (deinterleavedSource) {
+                return GroupReduceLoweringPlan::FullDeinterleavedVcaddRows;
+            }
+            return GroupReduceLoweringPlan::ContiguousVcaddRows;
+    }
+    llvm_unreachable("unknown group block class");
 }

@@ -40,10 +40,9 @@ namespace {
 using llvm::StringRef;
 
 enum class BishengVFAutoSyncMode {
-  Unspecified,
-  Off,
-  Fused,
-  Global,
+    Off,
+    Fused,
+    Global,
 };
 
 constexpr llvm::StringLiteral kNativeTemplateFallbackSymbolsMetadata =
@@ -57,8 +56,8 @@ static llvm::cl::opt<bool> enableSimtFastMath(
 
 static llvm::cl::opt<BishengVFAutoSyncMode> bishengVFAutoSyncMode(
     "bisheng-vf-auto-sync",
-    llvm::cl::desc("Explicit Bisheng VF auto-sync mode for VPTO device "
-                   "compilation; omit to use the toolchain default"),
+    llvm::cl::desc("Bisheng VF auto-sync mode for VPTO device "
+                   "compilation (default: off)"),
     llvm::cl::value_desc("off|fused|global"),
     llvm::cl::values(clEnumValN(BishengVFAutoSyncMode::Off, "off",
                                 "Disable Bisheng VF auto-sync"),
@@ -66,7 +65,40 @@ static llvm::cl::opt<BishengVFAutoSyncMode> bishengVFAutoSyncMode(
                                 "Use Bisheng fused VF auto-sync"),
                      clEnumValN(BishengVFAutoSyncMode::Global, "global",
                                 "Use Bisheng global VF auto-sync")),
-    llvm::cl::init(BishengVFAutoSyncMode::Unspecified));
+    llvm::cl::init(BishengVFAutoSyncMode::Off));
+
+// The one canonical pass-through representation for this invocation. The driver
+// renders every source -- the authored `pto.bisheng_args` attribute and the
+// -mllvm / -Xbisheng / --bisheng-arg spellings -- into a single token list,
+// writes that list back as the module attribute, and hands the same list here.
+// Object emission therefore has one representation and never looks at a
+// spelling, so no spelling can behave differently per backend.
+//
+// Three live device translation units consume it through appendBishengExtraArgs():
+// the device LLVM object compile, the emitc fatobj and the VPTO bridge wrapper
+// bitcode compile. A fourth call site, the public emitc device-object helper
+// (compileCppDeviceSourceToObject), has no in-tree caller and is untested.
+// The target-attribute probe in
+// lib/PTO/Transforms/VPTO/VPTOLLVMEmitterHelper.cpp and the host stub compiles
+// deliberately do not: see the comments there.
+static llvm::SmallVector<std::string, mlir::pto::kValue8> mergedBishengArgs;
+
+// The one helper every device argv composition calls with the list the driver
+// already merged (module attribute first, then the CLI spellings in
+// command-line order). PTOAS forwards these tokens verbatim: it does not curate
+// bisheng's option taxonomy and it does not reorder anything. What it does
+// control is placement -- the tokens go after PTOAS' own arguments and before
+// the fixed tail -- so a forwarded token that merely repeats one of our options
+// (for example a paired -o <path>) loses to ours.
+// A forwarded token that TAKES an operand is the user's own doing: a bare -o,
+// -x, -mllvm or -- inserted here consumes the next token of the fixed tail, and
+// bisheng then reports its own error against the composed command line. PTOAS
+// does not second-guess that.
+// Keep the call sites in sync: a new device compile that does not call this is a
+// silent feature hole.
+void appendBishengExtraArgs(llvm::SmallVectorImpl<std::string> &args) {
+  args.append(mergedBishengArgs.begin(), mergedBishengArgs.end());
+}
 
 static bool runCommandWithStderr(llvm::StringRef program,
                                  llvm::ArrayRef<std::string> ownedArgs,
@@ -332,7 +364,8 @@ static bool compileDeviceLLVMToObject(llvm::StringRef llPath,
                                       llvm::StringRef stderrPath,
                                       llvm::raw_ostream &diagOS,
                                       mlir::pto::BishengSchedulerMode schedulerMode,
-                                      bool needsPrintSupport = false,
+                                      bool needsPrintSupport,
+                                      bool hasBlockStridedMemory,
                                       llvm::StringRef aicoreLLModulePath = {});
 static bool compileHostStubToObject(llvm::StringRef stubPath,
                                     llvm::StringRef outObjPath,
@@ -424,6 +457,11 @@ static bool compileBridgeWrapperToBitcode(
   for (const std::string &includeDir : toolchain.cppIncludeDirs) {
     args.push_back("-I" + includeDir);
   }
+  // This is a device translation unit, so front-end options (-D, -I) and
+  // bitcode-stage codegen options belong here too. The linked result is later
+  // recompiled by compileDeviceLLVMToObject, which appends the same list again,
+  // so a driver-level option reaches codegen through that compile.
+  appendBishengExtraArgs(args);
   args.push_back(sourcePath);
   args.push_back("-o");
   args.push_back(outBitcodePath);
@@ -433,6 +471,7 @@ static bool compileBridgeWrapperToBitcode(
 
 // Links the bridge wrapper bitcode into the device IR with the llvm-link that
 // ships with the Bisheng toolchain, so both sides use one LLVM version.
+// Keep its output as bitcode: some CANN builds disable textual IR printing.
 static bool linkDeviceLLVMWithBridge(
     llvm::StringRef llPath, llvm::ArrayRef<std::string> bitcodePaths,
     llvm::StringRef outLinkedPath, const mlir::pto::CANNToolchain &toolchain,
@@ -443,8 +482,7 @@ static bool linkDeviceLLVMWithBridge(
     diagOS << "Error: unable to locate llvm-link: " << llvmLinkPath << "\n";
     return false;
   }
-  llvm::SmallVector<std::string, mlir::pto::kValue8> args = {llvmLinkPath, "-S",
-                                                             llPath.str()};
+  llvm::SmallVector<std::string, mlir::pto::kValue8> args = {llvmLinkPath, llPath.str()};
   for (const std::string &bitcodePath : bitcodePaths) {
     args.push_back(bitcodePath);
   }
@@ -533,7 +571,7 @@ public:
       return false;
     }
     mlir::pto::BridgeLinkInputs bridge;
-    if (!prepareBridgeLink(cubeBridgeBitcodePaths, cubeLinkedLLPath, bridge,
+    if (!prepareBridgeLink(cubeBridgeBitcodePaths, cubeLinkedBitcodePath, bridge,
                            diagOS)) {
       return false;
     }
@@ -559,8 +597,8 @@ public:
       return false;
     }
     mlir::pto::BridgeLinkInputs bridge;
-    if (!prepareBridgeLink(vectorBridgeBitcodePaths, vectorLinkedLLPath, bridge,
-                           diagOS)) {
+    if (!prepareBridgeLink(vectorBridgeBitcodePaths, vectorLinkedBitcodePath,
+                           bridge, diagOS)) {
       return false;
     }
     if (failed(mlir::pto::emitVPTOVectorDeviceObject(
@@ -627,6 +665,32 @@ public:
     }
     return ::linkDeviceObjects(deviceObjPaths, outputPath, toolchain.ldLldPath,
                                stderrPath, diagOS);
+  }
+
+  // Shared device pipeline used by both output paths: command logs, bridge
+  // wrapper bitcode linking, the per-target device compilations, and the
+  // ld.lld -r merge. Returns false on the first failing step.
+  bool emitDeviceObjects(llvm::Module *cubeModule, llvm::Module *vectorModule,
+                         const mlir::pto::CANNToolchain &toolchain,
+                         mlir::pto::VFSIMTSizeFixMode vfsimtSizeFixMode,
+                         mlir::pto::BishengSchedulerMode schedulerMode,
+                         llvm::ArrayRef<mlir::pto::BridgeWrapperTU> bridgeWrappers,
+                         llvm::raw_ostream &diagOS) {
+    if (!initCommandLogs(diagOS)) {
+      return false;
+    }
+    if (!compileBridgeWrappers(bridgeWrappers, cubeModule != nullptr,
+                               vectorModule != nullptr, toolchain, diagOS)) {
+      return false;
+    }
+    if (!emitCubeObject(cubeModule, toolchain, schedulerMode, diagOS)) {
+      return false;
+    }
+    if (!emitVectorObject(vectorModule, toolchain, vfsimtSizeFixMode,
+                          schedulerMode, diagOS)) {
+      return false;
+    }
+    return mergeDeviceObjects(toolchain, diagOS);
   }
 
   bool compileHostStub(const mlir::pto::CANNToolchain &toolchain,
@@ -721,22 +785,29 @@ public:
                                 "fatobj repack");
   }
 
+  // Device-object output mode (issue #1726): the merged relocatable device
+  // ELF is the final artifact, so callers stop after mergeDeviceObjects and
+  // copy this path to the output instead of running the host-stub packaging.
+  const std::string &getMergedDeviceObjPath() const {
+    return mergedDeviceObjPath;
+  }
+
 private:
   mlir::pto::TempFileRegistry &tempFiles;
   std::string cubeLLPath;
   bool prepareBridgeLink(const std::vector<std::string> &bitcodePaths,
-                         std::string &linkedLLPath,
+                         std::string &linkedBitcodePath,
                          mlir::pto::BridgeLinkInputs &bridge,
                          llvm::raw_ostream &diagOS) {
     if (bitcodePaths.empty()) {
       return true;
     }
-    if (failed(tempFiles.create("ptoas-device-bridge-linked", ".ll",
-                                linkedLLPath, diagOS))) {
+    if (failed(tempFiles.create("ptoas-device-bridge-linked", ".bc",
+                                linkedBitcodePath, diagOS))) {
       return false;
     }
     bridge.bitcodePaths = bitcodePaths;
-    bridge.linkedLLPath = linkedLLPath;
+    bridge.linkedBitcodePath = linkedBitcodePath;
     return true;
   }
 
@@ -747,8 +818,8 @@ private:
   std::string stderrPath;
   std::string stubPath;
   std::string hostStubObjPath;
-  std::string cubeLinkedLLPath;
-  std::string vectorLinkedLLPath;
+  std::string cubeLinkedBitcodePath;
+  std::string vectorLinkedBitcodePath;
   mlir::pto::PrintDTDataMode printMode = mlir::pto::PrintDTDataMode::None;
   std::vector<std::string> cubeBridgeBitcodePaths;
   std::vector<std::string> vectorBridgeBitcodePaths;
@@ -795,7 +866,8 @@ static bool runCommandWithStderr(llvm::StringRef program,
 // VF auto-sync and fastmath selections the driver resolved.
 static llvm::SmallVector<std::string, mlir::pto::kValue24>
 buildDeviceCompileArgs(llvm::StringRef targetCPU, llvm::StringRef bishengPath,
-                       bool needsPrintSupport) {
+                       bool needsPrintSupport, bool hasBlockStridedMemory)
+{
     llvm::SmallVector<std::string, mlir::pto::kValue24> args = {
         bishengPath.str(),
         std::string("--cce-aicore-arch=") + targetCPU.str(),
@@ -809,9 +881,13 @@ buildDeviceCompileArgs(llvm::StringRef targetCPU, llvm::StringRef bishengPath,
         "-mllvm",
         "-cce-dyn-kernel-stack-size=true",
     };
+    // BiSheng UBDSE can discard a store when a later store to the same UB
+    // address uses a complementary mask, leaving active lanes unwritten.
+    // Keep both stores until the mask coverage check is fixed (PTOAS #1762).
+    if (targetCPU.ends_with("-vec")) {
+        args.append({"-mllvm", "-cce-vf-enable-ub-dead-st-elimination=false"});
+    }
     switch (bishengVFAutoSyncMode) {
-        case BishengVFAutoSyncMode::Unspecified:
-            break;
         case BishengVFAutoSyncMode::Off:
             args.append({"-mllvm", "-cce-vf-auto-sync=off"});
             break;
@@ -824,18 +900,28 @@ buildDeviceCompileArgs(llvm::StringRef targetCPU, llvm::StringRef bishengPath,
     }
     args.push_back("-mllvm");
     args.push_back(std::string("--cce-simt-fpmath-combine=") + (enableSimtFastMath ? "true" : "false"));
+    if (hasBlockStridedMemory) {
+        // CANN's VF load/store elimination can merge a dense load with a
+        // block-strided load from the same UB base while ignoring its stride.
+        args.append({"-mllvm", "--cce-vf-enable-vf-ldst-elimination=false"});
+    }
     if (needsPrintSupport) {
         appendCcePrintFlags(args);
     }
+    // User --bisheng-arg entries come last here, so where PTOAS has no opinion
+    // the later value wins (e.g. a user -O3 over PTOAS' -O2). The per-variant
+    // scheduler tail is appended by the caller after this and keeps deciding
+    // the compile variant.
+    appendBishengExtraArgs(args);
     return args;
 }
 
 static bool compileDeviceLLVMToObject(
     llvm::StringRef llPath, llvm::StringRef outObjPath, llvm::StringRef targetCPU, llvm::StringRef bishengPath,
     llvm::StringRef stderrPath, llvm::raw_ostream& diagOS, mlir::pto::BishengSchedulerMode schedulerMode,
-    bool needsPrintSupport, llvm::StringRef aicoreLLModulePath)
+    bool needsPrintSupport, bool hasBlockStridedMemory, llvm::StringRef aicoreLLModulePath)
 {
-    auto args = buildDeviceCompileArgs(targetCPU, bishengPath, needsPrintSupport);
+    auto args = buildDeviceCompileArgs(targetCPU, bishengPath, needsPrintSupport, hasBlockStridedMemory);
     if (!aicoreLLModulePath.empty()) {
         args.append({"-cce-link-aicore-ll-module", aicoreLLModulePath.str()});
     }
@@ -1003,6 +1089,10 @@ static bool compileCppDeviceSourceToObject(
   for (const std::string &includeDir : toolchain.cppIncludeDirs) {
     args.push_back("-I" + includeDir);
   }
+  // No in-tree caller reaches this helper today (the live emitc path is
+  // compileCppDeviceSourceToFatobj), so this append site is untested. Keep it in
+  // sync anyway: it is part of the public ObjectEmission API.
+  appendBishengExtraArgs(args);
   args.push_back("-c");
   args.push_back(cppPath.str());
   args.push_back("-o");
@@ -1037,6 +1127,7 @@ static bool compileCppDeviceSourceToFatobj(
   for (const std::string &includeDir : toolchain.cppIncludeDirs) {
     args.push_back("-I" + includeDir);
   }
+  appendBishengExtraArgs(args);
   args.push_back(cppPath.str());
   args.push_back("-o");
   args.push_back(outObjPath.str());
@@ -1280,6 +1371,10 @@ static bool linkFatobjFiles(llvm::ArrayRef<std::string> fatobjPaths,
 
 } // namespace
 
+void mlir::pto::setBishengArgs(llvm::ArrayRef<std::string> args) {
+  mergedBishengArgs.assign(args.begin(), args.end());
+}
+
 mlir::pto::TempFileRegistry::~TempFileRegistry() { cleanup(); }
 
 void mlir::pto::TempFileRegistry::cleanup() {
@@ -1438,6 +1533,7 @@ mlir::LogicalResult mlir::pto::compileLLVMToDeviceObject(
   return compileDeviceLLVMToObject(llPath, outObjPath, getTargetCPU(target),
                                    toolchain.bishengPath, stderrPath, diagOS,
                                    schedulerMode, /*needsPrintSupport=*/false,
+                                   /*hasBlockStridedMemory=*/false,
                                    target == ObjectEmissionDeviceTarget::Cube
                                        ? toolchain.aicoreLLModulePath
                                        : llvm::StringRef())
@@ -1565,12 +1661,12 @@ static mlir::LogicalResult emitVPTODeviceObject(
   llvm::StringRef compileInput = llPath;
   if (!bridge.bitcodePaths.empty()) {
     const bool linked = linkDeviceLLVMWithBridge(
-        llPath, bridge.bitcodePaths, bridge.linkedLLPath, toolchain,
+        llPath, bridge.bitcodePaths, bridge.linkedBitcodePath, toolchain,
         stderrPath, diagOS);
     if (!linked) {
       return mlir::failure();
     }
-    compileInput = bridge.linkedLLPath;
+    compileInput = bridge.linkedBitcodePath;
   }
 
   // An explicit empty list disables native linking. Without metadata, retain
@@ -1617,7 +1713,12 @@ static mlir::LogicalResult emitVPTODeviceObject(
   const bool compiled = compileDeviceLLVMToObject(
       compileInput, outObjPath, resolveTargetCPU(module, target),
       toolchain.bishengPath, stderrPath, diagOS, schedulerMode,
-      printMode != mlir::pto::PrintDTDataMode::None, nativeModule);
+      printMode != mlir::pto::PrintDTDataMode::None,
+      llvm::any_of(module, [](const llvm::Function &function) {
+        return !function.use_empty() &&
+               (function.getName().starts_with("llvm.hivm.vsldb.") ||
+                function.getName().starts_with("llvm.hivm.vsstb."));
+      }), nativeModule);
   return compiled ? mlir::success() : mlir::failure();
 }
 
@@ -1664,22 +1765,9 @@ mlir::LogicalResult mlir::pto::emitFatobjLLVM(
   if (!artifacts.emitStubSource(stubSource, diagOS)) {
     return failure();
   }
-  if (!artifacts.initCommandLogs(diagOS)) {
-    return failure();
-  }
-  if (!artifacts.compileBridgeWrappers(bridgeWrappers, cubeModule != nullptr,
-                                       vectorModule != nullptr, toolchain,
-                                       diagOS)) {
-    return failure();
-  }
-  if (!artifacts.emitCubeObject(cubeModule, toolchain, schedulerMode, diagOS)) {
-    return failure();
-  }
-  if (!artifacts.emitVectorObject(vectorModule, toolchain,
-                                  vfsimtSizeFixMode, schedulerMode, diagOS)) {
-    return failure();
-  }
-  if (!artifacts.mergeDeviceObjects(toolchain, diagOS)) {
+  if (!artifacts.emitDeviceObjects(cubeModule, vectorModule, toolchain,
+                                  vfsimtSizeFixMode, schedulerMode,
+                                  bridgeWrappers, diagOS)) {
     return failure();
   }
 
@@ -1691,7 +1779,60 @@ mlir::LogicalResult mlir::pto::emitFatobjLLVM(
   return success();
 }
 
-mlir::LogicalResult mlir::pto::emitDeviceObjectLLVM(
+mlir::LogicalResult mlir::pto::emitVPTODeviceObjectsLLVM(
+    llvm::Module *cubeModule, llvm::Module *vectorModule,
+    llvm::StringRef outputPath, const CANNToolchain &toolchain,
+    TempFileRegistry &tempFiles, VFSIMTSizeFixMode vfsimtSizeFixMode,
+    llvm::raw_ostream &diagOS, BishengSchedulerMode schedulerMode,
+    llvm::ArrayRef<BridgeWrapperTU> bridgeWrappers,
+    PrintDTDataMode printMode) {
+  if (!cubeModule && !vectorModule) {
+    diagOS << "Error: VPTO device-object emission requires at least one "
+              "device module.\n";
+    return failure();
+  }
+
+  VPTOFatobjArtifacts artifacts(tempFiles);
+  artifacts.setPrintMode(printMode);
+  if (!artifacts.emitDeviceObjects(cubeModule, vectorModule, toolchain,
+                                  vfsimtSizeFixMode, schedulerMode,
+                                  bridgeWrappers, diagOS)) {
+    return failure();
+  }
+
+  // copy_file truncates its destination on open, so a failed copy (for
+  // example on ENOSPC) would destroy a valid object already sitting at the
+  // output path. Write to a sibling temporary file and atomically replace
+  // the output instead; the sibling lives in the same directory so the
+  // rename cannot cross filesystems.
+  llvm::SmallString<mlir::pto::kValue256> tempOutputPath;
+  std::error_code ec = llvm::sys::fs::createUniqueFile(
+      llvm::Twine(outputPath) + ".ptoas-write-%%%%%%", tempOutputPath);
+  if (ec) {
+    diagOS << "Error: creating a temporary output next to '" << outputPath
+           << "' failed: " << ec.message() << "\n";
+    return failure();
+  }
+  ec = llvm::sys::fs::copy_file(artifacts.getMergedDeviceObjPath(),
+                                tempOutputPath);
+  if (ec) {
+    (void)llvm::sys::fs::remove(tempOutputPath);
+    diagOS << "Error: writing device object to '" << outputPath
+           << "' failed: " << ec.message() << "\n";
+    return failure();
+  }
+  ec = llvm::sys::fs::rename(tempOutputPath, outputPath);
+  if (ec) {
+    (void)llvm::sys::fs::remove(tempOutputPath);
+    diagOS << "Error: moving device object to '" << outputPath
+           << "' failed: " << ec.message() << "\n";
+    return failure();
+  }
+  return success();
+}
+
+namespace mlir::pto {
+LogicalResult emitDeviceObjectLLVM(
     llvm::Module *cubeModule, llvm::Module *vectorModule,
     llvm::StringRef outputPath, const CANNToolchain &toolchain,
     TempFileRegistry &tempFiles, VFSIMTSizeFixMode vfsimtSizeFixMode,
@@ -1726,6 +1867,8 @@ mlir::LogicalResult mlir::pto::emitDeviceObjectLLVM(
   }
   return success();
 }
+
+} // namespace mlir::pto
 
 mlir::LogicalResult mlir::pto::mergeDeviceObjects(
     llvm::ArrayRef<std::string> deviceObjPaths, llvm::StringRef outObjPath,
@@ -1783,24 +1926,9 @@ mlir::LogicalResult mlir::pto::emitFatobjLLVMWithRuntime(
   if (!artifacts.emitStubSource(stubSource, diagOS)) {
     return failure();
   }
-  if (!artifacts.initCommandLogs(diagOS)) {
-    return failure();
-  }
-
-  if (!artifacts.compileBridgeWrappers(bridgeWrappers, cubeModule != nullptr,
-                                       vectorModule != nullptr, *toolchain,
-                                       diagOS)) {
-    return failure();
-  }
-  if (!artifacts.emitCubeObject(cubeModule, *toolchain, schedulerMode, diagOS)) {
-    return failure();
-  }
-  if (!artifacts.emitVectorObject(vectorModule, *toolchain,
-                                  vfsimtSizeFixMode, schedulerMode, diagOS)) {
-    return failure();
-  }
-
-  if (!artifacts.mergeDeviceObjects(*toolchain, diagOS)) {
+  if (!artifacts.emitDeviceObjects(cubeModule, vectorModule, *toolchain,
+                                   vfsimtSizeFixMode, schedulerMode,
+                                   bridgeWrappers, diagOS)) {
     return failure();
   }
 

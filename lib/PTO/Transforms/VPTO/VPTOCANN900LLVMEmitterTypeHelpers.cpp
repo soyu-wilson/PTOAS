@@ -6,7 +6,10 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 
+#include "PTO/Support/CodeConstants.h"
 #include "VPTOCANN900LLVMEmitterInternal.h"
+
+#include "llvm/ADT/SmallPtrSet.h"
 
 namespace mlir::pto::detail {
 
@@ -683,8 +686,9 @@ constexpr VcvtContractEntry kVcvtContractEntries[] = {
     {VcvtElemKind::F32, VcvtElemKind::S16, {"llvm.hivm.vcvtfi.f322s16.x", true, true, true, 32, false}},
     {VcvtElemKind::F32, VcvtElemKind::S32, {"llvm.hivm.vcvtfi.f322s32.x", true, true, false, 32, false}},
     {VcvtElemKind::F32, VcvtElemKind::S64, {"llvm.hivm.vcvtfi.f322s64.x", true, true, true, 32, false}},
-    {VcvtElemKind::F16, VcvtElemKind::F8E4M3, {"llvm.hivm.vcvtff.f162f8e4m3.x", true, true, true, 16, false}},
-    {VcvtElemKind::F16, VcvtElemKind::F8E5M2, {"llvm.hivm.vcvtff.f162f8e5m2.x", true, true, true, 16, false}},
+    // No F16/BF16 -> F8E4M3/F8E5M2 rows: A5 F2F has no f16/bf16 -> fp8 form
+    // at all (the simulator rejects RV_VCVT_F2F with the fused 16->8 types);
+    // those narrows stage through f32 at the VMI layer instead.
     {VcvtElemKind::F16, VcvtElemKind::HiF8, {"llvm.hivm.vcvtff.f162hif8.x", true, true, true, 16, false}},
     {VcvtElemKind::F16, VcvtElemKind::F32, {"llvm.hivm.vcvtff.f162f32.x", false, false, true, 16, false}},
     {VcvtElemKind::F16, VcvtElemKind::BF16, {"llvm.hivm.vcvtff.f162bf16.x", true, false, false, 16, false}},
@@ -692,8 +696,6 @@ constexpr VcvtContractEntry kVcvtContractEntries[] = {
     {VcvtElemKind::F16, VcvtElemKind::S16, {"llvm.hivm.vcvtfi.f162s16.x", true, true, false, 16, false}},
     {VcvtElemKind::F16, VcvtElemKind::S8, {"llvm.hivm.vcvtfi.f162s8.x", true, true, true, 16, false}},
     {VcvtElemKind::F16, VcvtElemKind::U8, {"llvm.hivm.vcvtfi.f162u8.x", true, true, true, 16, false}},
-    {VcvtElemKind::BF16, VcvtElemKind::F8E4M3, {"llvm.hivm.vcvtff.bf162f8e4m3.x", true, true, true, 16, false}},
-    {VcvtElemKind::BF16, VcvtElemKind::F8E5M2, {"llvm.hivm.vcvtff.bf162f8e5m2.x", true, true, true, 16, false}},
     {VcvtElemKind::BF16, VcvtElemKind::F4E1M2x2, {"llvm.hivm.vcvtff2.bf162f4e1m2x2.x", true, false, true, 16, false}},
     {VcvtElemKind::BF16, VcvtElemKind::F4E2M1x2, {"llvm.hivm.vcvtff2.bf162f4e2m1x2.x", true, false, true, 16, false}},
     {VcvtElemKind::BF16, VcvtElemKind::F16, {"llvm.hivm.vcvtff.bf162f16.x", true, true, false, 16, true}},
@@ -737,20 +739,32 @@ std::optional<VcvtContract> lookupVcvtContract(VcvtElemKind src, VcvtElemKind ds
   }
   return std::nullopt;
 }
-// VSQZ #st hint must only be set when the compacted vector feeds VSTUR.
-// Emitting #st=1 without a matching VSTUR consumer can deadlock hardware queues.
-uint64_t determineVsqzStoreHint(pto::VsqzOp vsqz) {
-  Value result = vsqz.getResult();
-  for (Operation *user : result.getUsers()) {
-    auto vstur = dyn_cast<pto::VsturOp>(user);
-    if (!vstur) {
-      continue;
+// VSQZ #st=1 pushes the squeezed byte count into SQZN for a following VSTUR.
+// Set it only when the compacted vector reaches a VSTUR value, directly or
+// through pto.vbitcast view ops; emitting #st=1 without a matching VSTUR
+// consumer can deadlock the hardware SQZN queue. A VSQZ used anywhere else is
+// a plain register compaction and must keep #st=0.
+uint64_t determineVsqzStoreHint(pto::VsqzOp vsqz)
+{
+    SmallVector<Value, mlir::pto::kValue4> worklist{vsqz.getResult()};
+    SmallPtrSet<Operation*, mlir::pto::kValue8> visitedBitcasts;
+    while (!worklist.empty()) {
+        Value current = worklist.pop_back_val();
+        for (Operation* user : current.getUsers()) {
+            if (auto vstur = dyn_cast<pto::VsturOp>(user)) {
+                if (vstur.getValue() == current) {
+                    return 1;
+                }
+                continue;
+            }
+            if (auto bitcast = dyn_cast<pto::VbitcastOp>(user)) {
+                if (visitedBitcasts.insert(bitcast).second) {
+                    worklist.push_back(bitcast.getResult());
+                }
+            }
+        }
     }
-    if (vstur.getValue() == result) {
-      return 1;
-    }
-  }
-  return 0;
+    return 0;
 }
 
 std::optional<uint64_t> parseLoadDistImmediate(StringRef dist, Type elementType) {

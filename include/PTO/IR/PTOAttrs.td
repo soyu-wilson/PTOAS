@@ -131,6 +131,30 @@ def PTO_DmaEngineEnum : PTO_I32Enum<
     PTO_DmaEngine_Rdma
   ]>;
 
+def PTO_UrmaCqePolicyEnum : PTO_I32Enum<
+  "UrmaCqePolicy", "URMA Gather completion notification policy", [
+    I32EnumAttrCase<"NoCqe", 0, "no_cqe">,
+    I32EnumAttrCase<"OneCqe", 1, "one_cqe">,
+    I32EnumAttrCase<"Final", 2, "final">
+  ]>;
+
+def PTO_UrmaCqePolicyAttr
+    : EnumAttr<PTO_Dialect, PTO_UrmaCqePolicyEnum, "urma_cqe_policy"> {
+  let assemblyFormat = "`<` params `>`";
+}
+
+def PTO_AsyncSubmitModeEnum : PTO_I32Enum<
+  "AsyncSubmitMode", "Asynchronous communication publication mode", [
+    I32EnumAttrCase<"Immediate", 0, "immediate">,
+    I32EnumAttrCase<"Defer", 1, "defer">,
+    I32EnumAttrCase<"DeferAndSubmit", 2, "defer_and_submit">
+  ]>;
+
+def PTO_AsyncSubmitModeAttr
+    : EnumAttr<PTO_Dialect, PTO_AsyncSubmitModeEnum, "async_submit_mode"> {
+  let assemblyFormat = "`<` params `>`";
+}
+
 //===----------------------------------------------------------------------===//
 // Tile load cache policy
 //===----------------------------------------------------------------------===//
@@ -150,6 +174,36 @@ def PTO_LoadCachePolicyAttr
     default policy preserves the target's ordinary load behavior. L2Bypass
     requests a target-defined load path that does not allocate in L2.
   }];
+}
+
+// A5 per-transfer instruction fields, kept separate from the generic cache
+// policy and from each other: NotAllocClean has direction-specific encodings.
+def PTO_LoadL2HintEnum : PTO_I32Enum<
+  "LoadL2Hint", "A5 tile load L2 hint", [
+    I32EnumAttrCase<"NormalFirstVictim", 0, "normal_first_victim">,
+    I32EnumAttrCase<"NormalLastVictim", 1, "normal_last_victim">,
+    I32EnumAttrCase<"NormalPersistent", 2, "normal_persistent">,
+    I32EnumAttrCase<"NotAllocKeep", 4, "not_alloc_keep">,
+    I32EnumAttrCase<"NotAllocClean", 5, "not_alloc_clean">,
+    I32EnumAttrCase<"NotAllocDrop", 6, "not_alloc_drop">
+  ]>;
+
+def PTO_LoadL2HintAttr
+    : EnumAttr<PTO_Dialect, PTO_LoadL2HintEnum, "load_l2_hint"> {
+  let assemblyFormat = "`<` params `>`";
+}
+
+def PTO_StoreL2HintEnum : PTO_I32Enum<
+  "StoreL2Hint", "A5 tile store L2 hint", [
+    I32EnumAttrCase<"NormalFirstVictim", 0, "normal_first_victim">,
+    I32EnumAttrCase<"NormalLastVictim", 1, "normal_last_victim">,
+    I32EnumAttrCase<"NormalPersistent", 2, "normal_persistent">,
+    I32EnumAttrCase<"NotAllocClean", 4, "not_alloc_clean">
+  ]>;
+
+def PTO_StoreL2HintAttr
+    : EnumAttr<PTO_Dialect, PTO_StoreL2HintEnum, "store_l2_hint"> {
+  let assemblyFormat = "`<` params `>`";
 }
 
 //===----------------------------------------------------------------------===//
@@ -610,6 +664,10 @@ def PTO_Layout_DN : I32EnumAttrCase<"DN", 1, "dn">;
 def PTO_Layout_NZ : I32EnumAttrCase<"NZ", 2, "nz">;
 def PTO_Layout_MX_A_ZZ : I32EnumAttrCase<"MX_A_ZZ", 3, "mx_a_zz">;
 def PTO_Layout_MX_B_NN : I32EnumAttrCase<"MX_B_NN", 4, "mx_b_nn">;
+def PTO_Layout_MX_A_ND : I32EnumAttrCase<"MX_A_ND", 5, "mx_a_nd">;
+def PTO_Layout_MX_A_DN : I32EnumAttrCase<"MX_A_DN", 6, "mx_a_dn">;
+def PTO_Layout_MX_B_ND : I32EnumAttrCase<"MX_B_ND", 7, "mx_b_nd">;
+def PTO_Layout_MX_B_DN : I32EnumAttrCase<"MX_B_DN", 8, "mx_b_dn">;
 
 def PTO_LayoutEnum : PTO_I32Enum<
   "Layout", "Global tensor layout (row/col/fractal)", [
@@ -617,16 +675,20 @@ def PTO_LayoutEnum : PTO_I32Enum<
     PTO_Layout_DN,
     PTO_Layout_NZ,
     PTO_Layout_MX_A_ZZ,
-    PTO_Layout_MX_B_NN
+    PTO_Layout_MX_B_NN,
+    PTO_Layout_MX_A_ND,
+    PTO_Layout_MX_A_DN,
+    PTO_Layout_MX_B_ND,
+    PTO_Layout_MX_B_DN
   ]>;
 
 def PTO_LayoutAttr : PTO_Attr<"Layout", "layout"> {
   let parameters = (ins EnumParameter<PTO_LayoutEnum>:$layout);
   let assemblyFormat = "`<` params `>`";
   let description = [{
-    Layout inferred from shape/stride for GlobalTensor:
+    GlobalTensor source layout:
       ND (row-major), DN (col-major), NZ (fractal),
-      MX_A_ZZ (A-side MX scale), MX_B_NN (B-side MX scale).
+      MX_A_ND/DN/ZZ (A-side MX scale), MX_B_ND/DN/NN (B-side MX scale).
   }];
 }
 
@@ -892,13 +954,17 @@ def PTO_SaturationModeAttr : EnumAttr<PTO_Dialect, PTO_SaturationModeEnum, "satu
 //===----------------------------------------------------------------------===//
 
 def PTO_DivPrecisionEnum : PTO_I32Enum<
-  "DivPrecision", "PTO TDIV precision mode", [
-    I32EnumAttrCase<"Default", 0, "default">,
-    I32EnumAttrCase<"HighPrecision", 1, "high_precision">
+  "DivPrecision", "PTO division algorithm selector", [
+    I32EnumAttrCase<"Intrinsic", 0, "intrinsic">,
+    I32EnumAttrCase<"DiffCompensation", 1, "diff_compensation">,
+    I32EnumAttrCase<"Precision1UlpFtzTrue", 2, "precision_1ulp_ftz_true">,
+    I32EnumAttrCase<"Precision0UlpFtzTrue", 3, "precision_0ulp_ftz_true">,
+    I32EnumAttrCase<"Precision0UlpFtzFalse", 4, "precision_0ulp_ftz_false">,
+    I32EnumAttrCase<"Precision1UlpFtzFalse", 5, "precision_1ulp_ftz_false">
   ]>;
 
 def PTO_DivPrecisionAttr : EnumAttr<PTO_Dialect, PTO_DivPrecisionEnum, "div_precision"> {
-  let summary = "TDIV precision mode attribute";
+  let summary = "division algorithm attribute";
 }
 //===----------------------------------------------------------------------===//
 // TEXP template controls

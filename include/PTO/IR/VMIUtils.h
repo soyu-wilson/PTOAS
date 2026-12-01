@@ -20,6 +20,31 @@
 
 namespace mlir::pto {
 
+inline bool isVMIUnspecifiedValue(Operation *op)
+{
+    auto unspecifiedValue = dyn_cast_or_null<PTOUnspecifiedValueOp>(op);
+    return unspecifiedValue &&
+        isa<VMIVRegType, VMIMaskType>(unspecifiedValue.getResult().getType());
+}
+
+inline bool isZeroPassthru(Value passthru)
+{
+    auto constant = passthru.getDefiningOp<VMIConstantOp>();
+    if (!constant) {
+        return false;
+    }
+    auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
+    if (!dense || !dense.isSplat()) {
+        return false;
+    }
+    Attribute splat = dense.getSplatValue<Attribute>();
+    if (auto integer = dyn_cast<IntegerAttr>(splat)) {
+        return integer.getValue().isZero();
+    }
+    auto floating = dyn_cast<FloatAttr>(splat);
+    return floating && floating.getValue().isPosZero();
+}
+
 inline constexpr StringLiteral kVMIDiagUnsupported = "VMI-UNSUPPORTED";
 inline constexpr StringLiteral kVMIDiagLayoutContract =
     "VMI-LAYOUT-CONTRACT";
@@ -33,6 +58,40 @@ inline constexpr StringLiteral kVMIDiagLayoutContractPrefix =
 inline constexpr StringLiteral kVMIDiagPassInvariantPrefix =
     "VMI-PASS-INVARIANT: ";
 inline constexpr StringLiteral kVMIDiagResidualOpPrefix = "VMI-RESIDUAL-OP: ";
+
+/// Layout explicitly attached to a VMI data or predicate type.
+inline VMILayoutAttr getVMIExplicitLayout(Type type)
+{
+    if (auto vreg = dyn_cast<VMIVRegType>(type)) {
+        return vreg.getLayoutAttr();
+    }
+    if (auto mask = dyn_cast<VMIMaskType>(type)) {
+        return mask.getLayoutAttr();
+    }
+    return {};
+}
+
+/// A predicate carrier retains lane order and drops the logical lane stride.
+inline VMILayoutAttr getVMIMaskCarrierLayout(VMILayoutAttr layout)
+{
+    if (!layout) {
+        return {};
+    }
+    MLIRContext* ctx = layout.getContext();
+    if (layout.isContiguous()) {
+        return VMILayoutAttr::getContiguous(ctx);
+    }
+    if (layout.isDeinterleaved()) {
+        return VMILayoutAttr::getDeinterleaved(ctx, layout.getFactor());
+    }
+    if (layout.isBlockDeinterleaved()) {
+        return VMILayoutAttr::getBlockDeinterleaved(ctx, layout.getFactor());
+    }
+    if (layout.isGroupSlots()) {
+        return VMILayoutAttr::getGroupSlots(ctx, layout.getNumGroups(), layout.getSlots());
+    }
+    return {};
+}
 
 struct VMIPhysicalLane {
   int64_t part = 0;

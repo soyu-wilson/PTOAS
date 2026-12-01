@@ -88,7 +88,9 @@ void TRowArgMaxOp::getEffects(
   // scratch write inflates local-memory planning and can trigger false
   // vec-overflow diagnostics, mirroring the fixed A5 TPRELU issue.
   addA2A3ScratchEffects(effects, getOperation(), getTmpMutable());
-  PTO_ADD_WRITE(effects, getDstMutable());
+  PTO_ADD_WRITE(effects, getDstIdxMutable());
+  addOptionalEffects(effects, getDstValMutable(), /*read=*/false,
+                     /*write=*/true);
 }
 
 PTO_DEFINE_UNARY_SCRATCH_EFFECTS(TRowMinOp, getSrcMutable(), getTmpMutable(),
@@ -101,7 +103,9 @@ void TRowArgMinOp::getEffects(
   // scratch write inflates local-memory planning and can trigger false
   // vec-overflow diagnostics, mirroring the fixed A5 TPRELU issue.
   addA2A3ScratchEffects(effects, getOperation(), getTmpMutable());
-  PTO_ADD_WRITE(effects, getDstMutable());
+  PTO_ADD_WRITE(effects, getDstIdxMutable());
+  addOptionalEffects(effects, getDstValMutable(), /*read=*/false,
+                     /*write=*/true);
 }
 
 PTO_DEFINE_UNARY_SCRATCH_EFFECTS(TRowSumOp, getSrcMutable(), getTmpMutable(),
@@ -138,6 +142,18 @@ void TSelOp::getEffects(
   // diagnostics.
   addA2A3ScratchEffects(effects, getOperation(), getTmpMutable());
   PTO_ADD_WRITE(effects, getDstMutable());
+}
+
+// TPARTSEL: Read(mask, src0, src1) -> Write(tmp on A2/A3, dst). Mirrors TSEL:
+// A5 does not consume tmp, so modeling it as scratch inflates local-memory
+// planning and can trigger false vec-overflow diagnostics.
+void TPartSelOp::getEffects(SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>& effects)
+{
+    PTO_ADD_READ(effects, getMaskMutable());
+    PTO_ADD_READ(effects, getSrc0Mutable());
+    PTO_ADD_READ(effects, getSrc1Mutable());
+    addA2A3ScratchEffects(effects, getOperation(), getTmpMutable());
+    PTO_ADD_WRITE(effects, getDstMutable());
 }
 
 // TSELS: Read(mask, src) -> Write(tmp on A2/A3, dst)

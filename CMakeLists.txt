@@ -8,8 +8,6 @@
 
 cmake_minimum_required(VERSION 3.20.0)
 
-include(cmake/fetch_cann_cmake.cmake)
-
 # CANN/Ascend CMake packages used by downstream PTOAS builds may still use the
 # pre-CMake-3.30 FetchContent_Populate(<declared-name>) pattern. Keep that
 # compatibility path enabled so CMake 4.x developer warnings do not become
@@ -19,6 +17,11 @@ if(POLICY CMP0169)
   cmake_policy(SET CMP0169 OLD)
   set(CMAKE_POLICY_DEFAULT_CMP0169 OLD)
 endif()
+
+# Include after the policy above: fetch_cann_cmake.cmake calls
+# FetchContent_Populate(), and a policy set after the include is too late for
+# the call inside it, so the strict CMake 4 gate fails on CMP0169.
+include(cmake/fetch_cann_cmake.cmake)
 
 # LLVM 19's AddMLIRPython.cmake still passes PRE_BUILD to the OUTPUT form of
 # add_custom_command(). CMake 4.1 diagnoses that legacy combination under the
@@ -46,7 +49,7 @@ if((NOT DEFINED MLIR_DIR OR MLIR_DIR STREQUAL "")
       "MLIR package directory derived from LLVM_BUILD_DIR")
 endif()
 
-project(ptoas VERSION 0.69)
+project(ptoas VERSION 0.79)
 
 # cann-cmake otherwise replaces an explicit CI launcher with its local ccache.
 if(CMAKE_C_COMPILER_LAUNCHER OR CMAKE_CXX_COMPILER_LAUNCHER)
@@ -288,6 +291,24 @@ if(BUILD_TESTING)
               "${CMAKE_CURRENT_SOURCE_DIR}/test/python/tload_cache_policy_bindings.py"
     )
     set_tests_properties(pto_tload_cache_policy_bindings PROPERTIES
+      LABELS "PTO"
+      ENVIRONMENT "${_pto_python_test_env}"
+    )
+    add_test(
+      NAME pto_transfer_l2_hint_bindings
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/test/python/transfer_l2_hint_bindings.py"
+    )
+    set_tests_properties(pto_transfer_l2_hint_bindings PROPERTIES
+      LABELS "PTO"
+      ENVIRONMENT "${_pto_python_test_env}"
+    )
+    add_test(
+      NAME pto_urma_gather_bindings
+      COMMAND "${Python3_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/test/python/urma_gather_bindings.py"
+    )
+    set_tests_properties(pto_urma_gather_bindings PROPERTIES
       LABELS "PTO"
       ENVIRONMENT "${_pto_python_test_env}"
     )

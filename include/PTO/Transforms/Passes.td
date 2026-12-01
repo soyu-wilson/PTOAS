@@ -34,6 +34,11 @@ def PTOInsertSync : Pass<"pto-insert-sync", "func::FuncOp"> {
   // Declare the constructor function name
   let constructor = "mlir::pto::createPTOInsertSyncPass()";
 
+  let options = [
+    Option<"deduplicateSlotEvents", "deduplicate-slot-events", "bool", "true",
+           "Deduplicate identical slot event protocols without changing their lifetime">
+  ];
+
   let dependentDialects = [
     "mlir::pto::PTODialect",
     "mlir::memref::MemRefDialect",
@@ -124,6 +129,8 @@ def PTOA5NormalizeTMov : Pass<"pto-a5-normalize-tmov", "func::FuncOp"> {
       dst(col_major) -> pto.treshape(row_major)
     This avoids unsupported A5 PTO-ISA vec->vec col_major TMOV paths while
     preserving alias semantics via SSA treshape (no real data movement).
+    Also establishes L0 scale addresses before matching MAT-to-scale TMOV or
+    TEXTRACT operations when the binding can be moved safely.
   }];
   let constructor = "mlir::pto::createPTOA5NormalizeTMovPass()";
   let dependentDialects = ["pto::PTODialect", "func::FuncDialect"];
@@ -825,11 +832,24 @@ def PTOVerifyTFree : Pass<"pto-verify-tfree", "func::FuncOp"> {
   ];
 }
 
+def PTOMaterializeTileIfResults : Pass<"pto-materialize-tile-if-results", "ModuleOp"> {
+  let summary = "Give dynamic Tile if results independent runtime descriptors";
+  let description = [{
+    In functions with validity mutation, insert fresh descriptor captures at
+    each Tile yield, after branch side effects. Captures share payload storage
+    and survive canonicalization/CSE until final EmitC result assignment.
+  }];
+  let constructor = "mlir::pto::createPTOMaterializeTileIfResultsPass()";
+  let dependentDialects = ["mlir::pto::PTODialect", "mlir::arith::ArithDialect",
+                           "mlir::scf::SCFDialect"];
+}
+
 def PTOResolveBufferSelect : Pass<"pto-resolve-buffer-select", "ModuleOp"> {
   let summary = "Resolve tile views and multi-buffer selections to addressed handles";
   let description = [{
     Consumes tile-native `pto.subview` operations rooted at an addressed
-    `pto.alloc_tile` or a runtime-bound `pto.declare_tile`, and
+    `pto.alloc_tile`, a runtime-bound `pto.declare_tile`, or their selected/view
+    descriptors (including scf.if, reshape and bitcast chains), and
     `pto.multi_tile_get %src[%k]` operations. Subviews become zero-copy
     addressed `pto.alloc_tile` handles after folding their physical offset.
 
@@ -1232,6 +1252,11 @@ def VMIPreAssignmentCombine
     logical group size into an ordinary contiguous `load`. It also rewrites
     the semantic pattern `group_broadcast(group_slot_load(...))` into the
     equivalent `group_broadcast_load` operation.
+
+    With VMI fastmath enabled, a single-use FP32 `vmul` followed by `vadd`
+    becomes `vmula`. Both operations must have identical masks and zero
+    inactive-lane behavior. Contraction uses one rounding instead of two;
+    `--vmi-fastmath=false` disables it.
   }];
   let constructor = "mlir::pto::createVMIPreAssignmentCombinePass()";
   let dependentDialects = ["mlir::func::FuncDialect",
@@ -1252,6 +1277,31 @@ def VMILayoutAssignment : Pass<"vmi-layout-assignment", "ModuleOp"> {
                            "mlir::pto::PTODialect",
                            "mlir::memref::MemRefDialect",
                            "mlir::scf::SCFDialect"];
+}
+
+def VMISetFastmathState : Pass<"vmi-set-fastmath", "ModuleOp"> {
+  let summary = "Record the VMI fastmath pipeline state on the module";
+  let description = [{
+    Records the VMI conversion state once on the module as
+    `pto.vmi_fastmath`.  That attribute is the single source of truth for
+    every VMI pass whose layout decisions depend on the lowering state (a dense
+    same-layout BF16 narrowing relation is only real when fastmath is enabled
+    and the cast rounds with Z and does not saturate), so those passes read it
+    back instead of taking their own option and cannot disagree.
+
+    The ptoas driver records `--vmi-fastmath` here.  Test pipelines that need a
+    specific state pin it with `-vmi-set-fastmath=vmi-fastmath=false`.
+  }];
+  let constructor = "mlir::pto::createVMISetFastmathStatePass()";
+  let options = [
+    Option<"enableVmiFastmath", "vmi-fastmath", "bool",
+           /*default=*/"true",
+           "The state to record. The default is true because enabled is the "
+           "historical conversion state and the state every benchmark baseline "
+           "uses; it is a recording knob, not a second user-facing switch - the "
+           "driver always records the value of --vmi-fastmath here, and test "
+           "pipelines should pass the value they mean explicitly.">,
+  ];
 }
 
 def VMILayoutRematerializeWeakProducers
@@ -1366,11 +1416,14 @@ def VMINormalizeSignlessIntToUnsigned :
       "Normalize signless integer element types on whitelisted VMI ops to "
       "unsigned by wrapping their vreg operands/results in pto.vmi.bitcast";
   let description = [{
-    Walks whitelisted VMI ops (currently pto.vmi.vdhist / pto.vmi.vchist)
-    and rewrites any VMIVReg operand or result whose element type is a
-    signless integer into the equivalent unsigned integer at the op's
-    boundary, using pto.vmi.bitcast to preserve the surrounding IR's type
-    contract. Downstream verifiers and lowerings therefore see only
+    Walks whitelisted VMI ops (min/max, right shifts, selected conversions,
+    integer min/max reductions, and vdhist/vchist) and rewrites any VMIVReg
+    operand or result whose element type is a signless integer into the
+    equivalent unsigned integer at the op's boundary, using pto.vmi.bitcast
+    to preserve the surrounding IR's type contract. For pto.vmi.vmaxs/vmins,
+    matching signless integer scalar operands are also converted to the same-
+    width unsigned type with bit-preserving unrealized_conversion_cast
+    operations. Downstream verifiers and lowerings therefore see only
     unsigned-typed whitelisted ops, matching the "signless == unsigned"
     convention at the VMI layer while leaving non-whitelisted IR untouched.
   }];
@@ -1433,11 +1486,13 @@ def VMIToVPTO : Pass<"vmi-to-vpto", "ModuleOp"> {
   }];
   let constructor = "mlir::pto::createVMIToVPTOPass()";
   let options = [
-    Option<"enableVmiFastmath", "vmi-fastmath", "bool",
-           /*default=*/"true",
-           "Enable VMI conversion fast paths that may change NaN results, "
-           "including f32-to-bf16 narrowing. Enabled by default; pass "
-           "vmi-fastmath=false to disable.">,
+    Option<"deprecatedVmiFastmath", "vmi-fastmath", "bool",
+           /*default=*/"false",
+           "Removed. This option used to select the VMI conversion state for "
+           "this pass alone, which is exactly the drift the state attribute "
+           "removes. Passing it is an error: use --vmi-fastmath on the driver, "
+           "or record the state with "
+           "-vmi-set-fastmath=vmi-fastmath=<bool> before the VMI passes.">,
     Option<"enableStableGatherMaskedLoad",
            "enable-stable-gather-masked-load", "bool",
            /*default=*/"false",
@@ -1455,6 +1510,32 @@ def VMIToVPTO : Pass<"vmi-to-vpto", "ModuleOp"> {
                            "mlir::pto::PTODialect",
                            "mlir::memref::MemRefDialect",
                            "mlir::scf::SCFDialect"];
+}
+
+def VPTOPack4StoreMaskNormalize
+    : Pass<"vpto-normalize-packed-store-mask", "ModuleOp"> {
+  let summary = "Normalize packed 4-bit store predicates to their byte granular spelling";
+  let description = [{
+    Rewrites the predicate of a `pto.vsts` operation that stores 4-bit packed
+    values with the `PK4_B32` distribution from the 32-bit granular spelling
+    into the byte granular spelling that covers exactly the same bytes.
+
+    Run this immediately after VMI-to-VPTO lowering. The lowering describes a
+    PK4_B32 store with a b32 predicate whose lanes are the 32-bit store groups,
+    but the A5 model executes such a store at full rate only when the predicate
+    is byte granular: four consecutive b8 lanes hold the four bytes of one
+    32-bit group. A static b32 prefix of N lanes therefore becomes a static b8
+    prefix of 4*N lanes (`PAT_VL64` becomes `PAT_ALL`, `PAT_VL32` becomes
+    `PAT_VL128`, and so on), and `pto.pbitcast` reinterprets the result back
+    to the b32 mask type of the store distribution.
+
+    Only a b32 mask that is directly produced by a static `pto.pset_b32`
+    prefix with a byte granular spelling is rewritten. Runtime `pto.plt_b32`
+    predicates, patterns without a legal byte spelling such as `PAT_VL3`,
+    non-packed element types, and non-PK4_B32 stores keep their original form.
+  }];
+  let constructor = "mlir::pto::createVPTOPack4StoreMaskNormalizePass()";
+  let dependentDialects = ["mlir::pto::PTODialect"];
 }
 
 def VPTOStatefulStreamFusion : Pass<"vpto-stateful-stream-fusion", "ModuleOp"> {
@@ -1633,6 +1714,10 @@ def PTOPrintAddressAnalysis
                            "mlir::pto::PTODialect",
                            "mlir::arith::ArithDialect",
                            "mlir::scf::SCFDialect"];
+  let options = [
+    Option<"memoryQueries", "memory-queries", "bool", "false",
+           "Print contextual range and memory overlap queries">
+  ];
 }
 
 def PTOVPTOPtrBoundary

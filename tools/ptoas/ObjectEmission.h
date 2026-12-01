@@ -88,6 +88,13 @@ LogicalResult writeHostStubSource(llvm::StringRef stubSource,
                                   llvm::StringRef path,
                                   llvm::raw_ostream &diagOS);
 
+/// Install the merged, canonical pass-through list for this invocation. The
+/// driver renders every source into this list and writes the same tokens back
+/// as `pto.bisheng_args`, so object emission has one representation. The tokens
+/// are forwarded verbatim: PTOAS does not validate or reorder them, it only
+/// places them after its own arguments and before the per-variant tail.
+void setBishengArgs(llvm::ArrayRef<std::string> args);
+
 LogicalResult compileCppToDeviceObject(
     llvm::StringRef cppPath, llvm::StringRef outObjPath,
     ObjectEmissionDeviceTarget target, const CANNToolchain &toolchain,
@@ -135,10 +142,10 @@ struct BridgeWrapperTU {
 enum class PrintDTDataMode { None, Implicit, Explicit };
 
 /// Bridge wrapper bitcode to link into one device module before the Bisheng
-/// object compile. `linkedLLPath` is where the linked IR is written.
+/// object compile. `linkedBitcodePath` is where the linked bitcode is written.
 struct BridgeLinkInputs {
   llvm::ArrayRef<std::string> bitcodePaths;
-  llvm::StringRef linkedLLPath;
+  llvm::StringRef linkedBitcodePath;
 };
 
 LogicalResult emitVPTOVectorDeviceObject(
@@ -164,11 +171,16 @@ LogicalResult emitFatobjLLVM(
     llvm::ArrayRef<BridgeWrapperTU> bridgeWrappers = {},
     PrintDTDataMode printMode = PrintDTDataMode::None);
 
-LogicalResult emitDeviceObjectLLVM(
-    llvm::Module *cubeModule, llvm::Module *vectorModule,
-    llvm::StringRef outputPath, const CANNToolchain &toolchain,
-    TempFileRegistry &tempFiles, VFSIMTSizeFixMode vfsimtSizeFixMode,
-    llvm::raw_ostream &diagOS,
+// Device-object output mode: runs the same device pipeline as
+// emitFatobjLLVM (bridge wrapper linking, per-target device compilation,
+// VFSIMT size repair, and the ld.lld -r merge) but stops before host-stub
+// compilation and fatobj packaging, writing the merged relocatable AI Core
+// ELF to outputPath. Requires at least one device module.
+LogicalResult emitVPTODeviceObjectsLLVM(
+    llvm::Module* cubeModule, llvm::Module* vectorModule,
+    llvm::StringRef outputPath, const CANNToolchain& toolchain,
+    TempFileRegistry& tempFiles, VFSIMTSizeFixMode vfsimtSizeFixMode,
+    llvm::raw_ostream& diagOS,
     BishengSchedulerMode schedulerMode = BishengSchedulerMode::Auto,
     llvm::ArrayRef<BridgeWrapperTU> bridgeWrappers = {},
     PrintDTDataMode printMode = PrintDTDataMode::None);

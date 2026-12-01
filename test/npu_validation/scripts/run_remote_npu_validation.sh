@@ -14,7 +14,7 @@ RUN_MODE="${RUN_MODE:-npu}"   # npu|sim
 SOC_VERSION="${SOC_VERSION:-Ascend910}"
 GOLDEN_MODE="${GOLDEN_MODE:-npu}"  # sim|npu|skip
 PTO_ISA_REPO="${PTO_ISA_REPO:-https://gitcode.com/cann/pto-isa.git}"
-PTO_ISA_COMMIT="${PTO_ISA_COMMIT:-5649f0522ba9987fd22cbf18923b729b97c5f2ff}"
+PTO_ISA_COMMIT="${PTO_ISA_COMMIT:-bed4f813ed09d54472c4273e22617dfad818650a}"
 DEVICE_ID="${DEVICE_ID:-}"
 SKIP_CASES="${SKIP_CASES:-}"          # comma/space separated testcase names
 RUN_ONLY_CASES="${RUN_ONLY_CASES:-}"  # comma/space separated testcase names or model groups
@@ -777,6 +777,41 @@ while IFS= read -r -d '' cpp; do
     log "SKIP: ${testcase} (SKIP_CASES)"
     continue
   fi
+
+  # print_passthrough lowers pto.TPrintOp to TPRINT, but pto-isa declares
+  # TPRINT only under `_DEBUG` or `__CPU_SIM`. Board builds are release builds,
+  # so the case cannot compile on either board. Record it instead of counting a
+  # compile error as a regression.
+  if [[ "${testcase}" == "print_passthrough" ]]; then
+    skip_count=$((skip_count + 1))
+    printf "%s\tSKIP\t%s\tTPRINT is declared only under _DEBUG/__CPU_SIM in pto-isa\n" "${case_id}" "${STAGE}" >> "${RESULTS_TSV}"
+    log "SKIP: ${testcase} (TPRINT is debug-only in pto-isa)"
+    continue
+  fi
+  if [[ "${case_id}" == "CommSync/a3_comm_p2p" ]]; then
+    # A3 Nightly sets Ascend910 even on hosts where npu-smi omits the chip name.
+    if [[ "${RUN_MODE}" != npu || "${PTOAS_BOARD_IS_A5}" == 1 || "${SOC_VERSION,,}" != ascend910* ]]; then
+      skip_count=$((skip_count + 1))
+      printf "%s\tSKIP\t%s\trequires A3 board\n" "${case_id}" "${STAGE}" >> "${RESULTS_TSV}"
+      log "SKIP: ${case_id} (requires A3 board)"
+    elif [[ "${STAGE}" == run && -n "${TASKQUEUE_INSIDE:-}" && "${TASK_DEVICE:-}" != *,* ]]; then
+      skip_count=$((skip_count + 1))
+      printf "%s\tSKIP\t%s\trequires two reserved devices\n" "${case_id}" "${STAGE}" >> "${RESULTS_TSV}"
+      log "SKIP: ${case_id} (requires two reserved devices)"
+    elif bash "${case_dir}/npu_validation/${testcase}/board_run.sh" \
+        "${cpp}" "${OUTPUT_ROOT}/${case_id}" "${PTO_ISA_ROOT}" "${STAGE}"; then
+      ok_count=$((ok_count + 1))
+      printf "%s\tOK\t%s\tA3 P2P TPUT/TGET\n" "${case_id}" "${STAGE}" >> "${RESULTS_TSV}"
+      log "OK: ${case_id}"
+    else
+      case_rc=$?
+      status=1
+      fail_count=$((fail_count + 1))
+      printf "%s\tFAIL\t%s\texit=%s\n" "${case_id}" "${STAGE}" "${case_rc}" >> "${RESULTS_TSV}"
+      log "ERROR: ${case_id} failed (exit ${case_rc})"
+    fi
+    continue
+  fi
   if [[ "${STAGE}" == "run" && "${RUN_MODE}" == "npu" ]] && case_requires_multicard_comm "${cpp}"; then
     skip_count=$((skip_count + 1))
     printf "%s\tSKIP\t%s\trequires multi-card communication harness\n" "${case_id}" "${STAGE}" >> "${RESULTS_TSV}"
@@ -789,7 +824,11 @@ while IFS= read -r -d '' cpp; do
     log "SKIP: ${testcase} (pto-isa missing TPARTARG intrinsics)"
     continue
   fi
-  if [[ "${testcase}" == "gemvmx" ]]; then
+  # A5-only samples. ci.yml already gates these by SOC_VERSION; the board
+  # driver needs the same gate because the A3 nightly enumerates the whole
+  # manifest. matmul_mx_low_precision uses FP8 e8m0/e5m2 forms that the A3
+  # compiler rejects.
+  if [[ "${testcase}" == "gemvmx" || "${testcase}" == "matmul_mx_low_precision" ]]; then
     soc_lc="$(printf '%s' "${SOC_VERSION:-}" | tr '[:upper:]' '[:lower:]')"
     if [[ "$soc_lc" != *"a5"* && "$soc_lc" != *"950"* ]]; then
       skip_count=$((skip_count + 1))

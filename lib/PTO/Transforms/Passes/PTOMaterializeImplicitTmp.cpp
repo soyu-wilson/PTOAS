@@ -13,7 +13,9 @@
 
 #include "PTO/IR/PTO.h"
 #include "PTO/IR/PTODialect.h"
+#include "PTO/IR/PTOLayoutUtils.h"
 #include "PTO/IR/PTOTypeUtils.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -23,6 +25,7 @@
 
 #include <cassert>
 #include <limits>
+#include <type_traits>
 
 using namespace mlir;
 
@@ -323,13 +326,24 @@ static void rebuildTGatherWithTmp(pto::TGatherOp op, Value tmp) {
                                         op.getKValue() ? 1 : 0});
 }
 
-static LogicalResult materializeTGatherTmp(pto::TGatherOp op, bool requireExplicitTmp, MLIRContext *ctx) {
+static LogicalResult materializeTGatherTmp(pto::TGatherOp op,
+                                           bool requireExplicitTmp,
+                                           bool materializeA5IndexPlaceholder,
+                                           MLIRContext *ctx) {
   bool isA5 = pto::getTargetArch(op) == pto::PTOArch::A5;
-  bool needsTmp = !op.getTmp() && !op.hasMaskForm() && !(isA5 && op.hasIndexForm());
+  // The current PTO-ISA index-form overload takes a tmp operand on every
+  // architecture. A5 does not consume this buffer algorithmically, but it
+  // still needs an ABI placeholder before EmitC. Mask-form remains the only
+  // form that does not take a tmp operand.
+  bool needsTmp = !op.getTmp() && !op.hasMaskForm();
   if (!needsTmp) {
     return success();
   }
-  if (requireExplicitTmp) {
+  bool isA5IndexPlaceholder = isA5 && op.hasIndexForm();
+  if (isA5IndexPlaceholder && !materializeA5IndexPlaceholder) {
+    return success();
+  }
+  if (requireExplicitTmp && !isA5IndexPlaceholder) {
     return op.emitOpError("requires explicit tmp when PlanMemory is skipped");
   }
   FailureOr<pto::TileBufType> type =
@@ -347,6 +361,291 @@ static LogicalResult materializeTGatherTmp(pto::TGatherOp op, bool requireExplic
     return failure();
   }
   rebuildTGatherWithTmp(op, *tmp);
+  return success();
+}
+
+// Compare-form K tile: one threshold per row stored in the src dtype (typed
+// encoding). pto-isa's compare TGATHER addresses K linearly (kPtr[i] for
+// i < srcRows), so only the first srcRows linear elements must be valid; the
+// tile shape below just packs them into 32-byte rows with no wasted columns.
+static FailureOr<int64_t> getTGatherSrcRows(pto::TGatherOp op) {
+  auto shape = getShapeVec(op.getSrc().getType());
+  if (shape.size() != mlir::pto::kValue2 || shape[0] <= 0 || shape[1] <= 0 ||
+      hasDynamicDim(shape)) {
+    return failure();
+  }
+  return shape[0];
+}
+
+static FailureOr<pto::TileBufType> makeTGatherKType(pto::TGatherOp op, int64_t rows,
+                                                    MLIRContext *ctx) {
+  constexpr int64_t kKRowAlignBytes = 32;
+  auto srcTile = dyn_cast<pto::TileBufType>(op.getSrc().getType());
+  if (!srcTile) {
+    return failure();
+  }
+  Type elemTy = srcTile.getElementType();
+  uint64_t elemBytes = mlir::pto::getPTOStorageElemByteSize(elemTy);
+  if (elemBytes == 0 || elemBytes > kKRowAlignBytes) {
+    return failure();
+  }
+  // Pack the rows thresholds contiguously: ceil(rows*elemBytes/32) rows of
+  // 32/elemBytes columns. Compare gathers use small row counts, so this stays
+  // within a few hundred bytes even at the rows cap.
+  int64_t cols = kKRowAlignBytes / static_cast<int64_t>(elemBytes);
+  int64_t kRows = llvm::divideCeil(rows * static_cast<int64_t>(elemBytes),
+                                   kKRowAlignBytes);
+  return makeVecTmpType(ctx, {kRows, cols}, elemTy, {kRows, cols});
+}
+
+static FailureOr<int64_t> getConstantI64(Value value) {
+  if (auto constOp = value.getDefiningOp<arith::ConstantOp>()) {
+    if (auto intAttr = dyn_cast<IntegerAttr>(constOp.getValue())) {
+      return intAttr.getInt();
+    }
+  }
+  return failure();
+}
+
+// Byte footprint of one allocated tile buffer, mirroring PlanMemory's
+// computeTileBufBytes/computeConvTileBytes rules (PTOPlanMemoryModern.cpp).
+// compact = row_plus_one buffers physically exceed product(shape) by one pad
+// element per major row, and conv buffers are sized by their explicit
+// buffer_size. Any shape that is not statically representable fails.
+static FailureOr<uint64_t> computeAllocTileBytes(Value tile) {
+  if (auto type = dyn_cast<pto::TileBufType>(tile.getType())) {
+    uint64_t elemBytes = mlir::pto::getPTOStorageElemByteSize(type.getElementType());
+    if (elemBytes == 0) {
+      return failure();
+    }
+    ArrayRef<int64_t> shape = type.getShape();
+    uint64_t numel = 1;
+    for (int64_t dim : shape) {
+      if (dim == ShapedType::kDynamic) {
+        return failure();
+      }
+      numel *= static_cast<uint64_t>(dim);
+    }
+    if (type.getCompactModeI32() ==
+        static_cast<int32_t>(pto::CompactMode::RowPlusOne)) {
+      if (shape.size() != mlir::pto::kValue2) {
+        return failure();
+      }
+      bool rowMajor = type.getBLayoutValueI32() ==
+                      static_cast<int32_t>(pto::BLayout::RowMajor);
+      uint64_t major = static_cast<uint64_t>(rowMajor ? shape[0] : shape[1]);
+      uint64_t minor = static_cast<uint64_t>(rowMajor ? shape[1] : shape[0]);
+      if (major == 0 || minor == 0) {
+        return uint64_t{0};
+      }
+      return ((major - 1) * (minor + 1) + minor) * elemBytes;
+    }
+    return numel * elemBytes;
+  }
+  if (auto convType = dyn_cast<pto::ConvTileBufType>(tile.getType())) {
+    uint64_t elemBytes =
+        mlir::pto::getPTOStorageElemByteSize(convType.getElementType());
+    if (elemBytes == 0 || convType.getBufferSizeValue() <= 0) {
+      return failure();
+    }
+    return static_cast<uint64_t>(convType.getBufferSizeValue()) * elemBytes;
+  }
+  return failure();
+}
+
+static std::optional<pto::AddressSpace> getTileAddressSpace(Type type) {
+  auto readSpace = [](auto tileType) -> std::optional<pto::AddressSpace> {
+    if (auto attr =
+            dyn_cast_or_null<pto::AddressSpaceAttr>(tileType.getMemorySpace())) {
+      return attr.getAddressSpace();
+    }
+    return std::nullopt;
+  };
+  if (auto tileType = dyn_cast<pto::TileBufType>(type)) {
+    return readSpace(tileType);
+  }
+  if (auto convType = dyn_cast<pto::ConvTileBufType>(type)) {
+    return readSpace(convType);
+  }
+  if (auto multiType = dyn_cast<pto::MultiTileBufType>(type)) {
+    return getTileAddressSpace(multiType.getSlotType());
+  }
+  return std::nullopt;
+}
+
+// At level3 every user tile carries an explicit constant addr and PlanMemory
+// is skipped, so place the K tile after the last used byte of the VEC address
+// space to keep the address plan user-owned. Level3 addresses are per-space:
+// non-VEC allocs (mat/left/right/acc, ...) number their own spaces and must
+// not push the VEC-space K placement.
+static FailureOr<int64_t> computeLevel3KAddr(pto::TGatherOp op) {
+  constexpr int64_t kKAddrAlignBytes = 32;
+  int64_t maxEnd = 0;
+  bool blocked = false;
+  Operation *funcOp = op->getParentOp();
+  while (funcOp && !isa<func::FuncOp>(funcOp)) {
+    funcOp = funcOp->getParentOp();
+  }
+  if (!funcOp) {
+    return failure();
+  }
+  funcOp->walk([&](Operation *node) {
+    if (auto reserve = dyn_cast<pto::ReserveBufferOp>(node)) {
+      if (reserve.getLocation().getAddressSpace() == pto::AddressSpace::VEC) {
+        auto baseAttr = reserve.getBaseAttr();
+        if (baseAttr) {
+          // A resolved reserved region occupies [base, base + size).
+          maxEnd =
+              std::max(maxEnd, baseAttr.getInt() + static_cast<int64_t>(reserve.getSize()));
+        } else {
+          // Auto-allocated reservation: the placement is not knowable here.
+          blocked = true;
+        }
+      }
+      return;
+    }
+    if (isa<pto::ImportReservedBufferOp>(node)) {
+      // The peer region address is only resolvable through the peer function.
+      blocked = true;
+      return;
+    }
+    if (auto assign = dyn_cast<pto::TAssignOp>(node)) {
+      // Runtime address rebinding defeats any static placement.
+      auto space = getTileAddressSpace(assign.getTile().getType());
+      if (!space || *space == pto::AddressSpace::VEC) {
+        blocked = true;
+      }
+      return;
+    }
+    auto alloc = dyn_cast<pto::AllocTileOp>(node);
+    if (!alloc) {
+      if (auto multi = dyn_cast<pto::AllocMultiTileOp>(node)) {
+        auto space = getTileAddressSpace(multi.getResult().getType());
+        if (space && *space == pto::AddressSpace::VEC) {
+          blocked = true;
+        }
+      }
+      return;
+    }
+    auto space = getTileAddressSpace(alloc.getResult().getType());
+    if (!space) {
+      blocked = true;
+      return;
+    }
+    if (*space != pto::AddressSpace::VEC) {
+      return;
+    }
+    if (!alloc.getAddr()) {
+      return;
+    }
+    FailureOr<int64_t> addr = getConstantI64(alloc.getAddr());
+    FailureOr<uint64_t> bytes = computeAllocTileBytes(alloc.getResult());
+    if (failed(addr) || failed(bytes)) {
+      blocked = true;
+      return;
+    }
+    maxEnd = std::max(maxEnd, *addr + static_cast<int64_t>(*bytes));
+  });
+  if (blocked) {
+    return failure();
+  }
+  return llvm::alignTo(maxEnd, kKAddrAlignBytes);
+}
+
+// Allocate the typed K tile; at level3 place it after the VEC-space range.
+static FailureOr<Value> createTGatherKTile(pto::TGatherOp op,
+                                           pto::TileBufType kType, bool level3,
+                                           OpBuilder &builder) {
+  Value addrVal;
+  if (level3) {
+    FailureOr<int64_t> addr = computeLevel3KAddr(op);
+    if (failed(addr)) {
+      op.emitOpError("failed to place the materialized K tile: VEC-space level3 "
+                     "tile addrs must be constants on plain alloc_tile ops, and "
+                     "VEC-space pto.tassign / auto-allocated reserve_buffer / "
+                     "import_reserved_buffer usage prevents K placement");
+      return failure();
+    }
+    // Mirror PlanMemory's VEC local-memory sizes (getMemSpec).
+    const int64_t vecCapacityBytes =
+        pto::getTargetArch(op.getOperation()) == pto::PTOArch::A5 ? 253952
+                                                                  : 196608;
+    uint64_t elemBytes =
+        mlir::pto::getPTOStorageElemByteSize(kType.getElementType());
+    int64_t kBytes = static_cast<int64_t>(elemBytes);
+    for (int64_t dim : kType.getShape()) {
+      kBytes *= dim;
+    }
+    if (*addr + kBytes > vecCapacityBytes) {
+      op.emitOpError("the materialized K tile does not fit the VEC local "
+                     "memory at level3");
+      return failure();
+    }
+    addrVal = builder.create<arith::ConstantOp>(op.getLoc(),
+                                                builder.getI64IntegerAttr(*addr));
+  }
+  return builder.create<pto::AllocTileOp>(op.getLoc(), kType, addrVal, Value(),
+                                          Value(), pto::ConvTileConfigAttr())
+      .getResult();
+}
+
+// Rebuild the tgather with its kValue operand replaced by the K tile.
+static void rebuildTGatherWithK(pto::TGatherOp op, Value kTile) {
+  SmallVector<Value> operands{op.getSrc(), op.getDst()};
+  int32_t hasCdst = op.getCdst() ? 1 : 0;
+  int32_t hasIndices = op.getIndices() ? 1 : 0;
+  int32_t hasTmp = op.getTmp() ? 1 : 0;
+  if (op.getCdst()) {
+    operands.push_back(op.getCdst());
+  }
+  if (op.getIndices()) {
+    operands.push_back(op.getIndices());
+  }
+  if (op.getTmp()) {
+    operands.push_back(op.getTmp());
+  }
+  operands.push_back(kTile);
+  rebuildWithOperands(op.getOperation(), operands,
+                      ArrayRef<int32_t>{1, 1, hasCdst, hasIndices, hasTmp, 1});
+}
+
+// Lower the authored scalar kValue into the K tile expected by the pto-isa
+// compare TGATHER ABI. The scalar itself is forwarded to one tsetval per row,
+// so dynamic (non-constant) thresholds are supported as well.
+static LogicalResult materializeTGatherKTile(pto::TGatherOp op, bool level3,
+                                             MLIRContext *ctx) {
+  Value kValue = op.getKValue();
+  if (!kValue || isa<pto::TileBufType>(kValue.getType())) {
+    return success();
+  }
+  // Each row's threshold is one scalar store, so keep the row count small;
+  // compare gathers operate on a handful of rows in practice.
+  constexpr int64_t kMaxKRows = 256;
+  FailureOr<int64_t> rows = getTGatherSrcRows(op);
+  if (failed(rows)) {
+    return op.emitOpError(
+        "requires a static tile_buf src shape to materialize the compare-form "
+        "K tile");
+  }
+  if (*rows > kMaxKRows) {
+    return op.emitOpError("compare-form K tile materialization supports src "
+                          "rows <= ") << kMaxKRows << ", got " << *rows;
+  }
+  FailureOr<pto::TileBufType> kType = makeTGatherKType(op, *rows, ctx);
+  if (failed(kType)) {
+    return op.emitOpError(
+        "cannot represent the compare-form K tile for the src element type");
+  }
+  OpBuilder builder(op);
+  FailureOr<Value> kTile = createTGatherKTile(op, *kType, level3, builder);
+  if (failed(kTile)) {
+    return failure();
+  }
+  for (int64_t i = 0; i < *rows; ++i) {
+    Value offset = builder.create<arith::ConstantIndexOp>(op.getLoc(), i);
+    builder.create<pto::TSetValOp>(op.getLoc(), *kTile, offset, kValue);
+  }
+  rebuildTGatherWithK(op, *kTile);
   return success();
 }
 
@@ -608,8 +907,21 @@ static LogicalResult replaceRowReductionWithTmp(OpTy op,
     return failure();
   }
 
-  rebuildWithOperands(op.getOperation(), {op.getSrc(), *tmp, op.getDst()},
-                      ArrayRef<int32_t>{1, 1, 1});
+  if constexpr (std::is_same_v<OpTy, pto::TRowArgMaxOp> ||
+                std::is_same_v<OpTy, pto::TRowArgMinOp> ||
+                std::is_same_v<OpTy, pto::TColArgMaxOp> ||
+                std::is_same_v<OpTy, pto::TColArgMinOp>) {
+    SmallVector<Value> operands{op.getSrc(), *tmp, op.getDstIdx()};
+    Value dstVal = op.getDstVal();
+    if (dstVal) {
+      operands.push_back(dstVal);
+    }
+    rebuildWithOperands(op.getOperation(), operands,
+                        ArrayRef<int32_t>{1, 1, 1, dstVal ? 1 : 0});
+  } else {
+    rebuildWithOperands(op.getOperation(), {op.getSrc(), *tmp, op.getDst()},
+                        ArrayRef<int32_t>{1, 1, 1});
+  }
   return success();
 }
 
@@ -735,16 +1047,28 @@ static LogicalResult materializeTPReluTmpOp(pto::TPReluOp typedOp,
       *type, {1, 1, 1, 1}, isA5 ? false : requireExplicitTmp, "tprelu");
 }
 
+static FailureOr<pto::TileBufType>
+makeRemainderTmpType(Operation *op, Value dst, pto::RemPrecision precision) {
+  const auto cols = pto::getA2A3RemainderScratchCols(dst, op, precision);
+  if (!cols) {
+    return failure();
+  }
+  auto dstTy = cast<pto::TileBufType>(dst.getType());
+  return makeVecTmpType(op->getContext(), {1, *cols}, dstTy.getElementType(),
+                        {1, *cols});
+}
+
 static LogicalResult materializeTRemTmpOp(pto::TRemOp typedOp,
                                           bool requireExplicitTmp,
                                           MLIRContext *ctx) {
   Operation *op = typedOp.getOperation();
   bool isA5 = pto::getTargetArch(op) == pto::PTOArch::A5;
   auto type = isA5 ? makeA5PlaceholderTmpType(ctx, typedOp.getDst())
-                   : makeRowsTmpType(ctx, typedOp.getDst(), 2);
+                   : makeRemainderTmpType(op, typedOp.getDst(),
+                                          typedOp.getPrecisionType());
   if (failed(type)) {
     return typedOp.emitOpError(
-        "requires static tile_buf dst to materialize implicit trem tmp");
+        "cannot determine dst row stride to materialize implicit trem tmp");
   }
   return replaceFixedDpsOpWithTmp(
       op, {typedOp.getSrc0(), typedOp.getSrc1(), Value(), typedOp.getDst()},
@@ -757,10 +1081,11 @@ static LogicalResult materializeTRemSTmpOp(pto::TRemSOp typedOp,
   Operation *op = typedOp.getOperation();
   bool isA5 = pto::getTargetArch(op) == pto::PTOArch::A5;
   auto type = isA5 ? makeA5PlaceholderTmpType(ctx, typedOp.getDst())
-                   : makeRowsTmpType(ctx, typedOp.getDst(), 1);
+                   : makeRemainderTmpType(op, typedOp.getDst(),
+                                          pto::RemPrecision::Default);
   if (failed(type)) {
     return typedOp.emitOpError(
-        "requires static tile_buf dst to materialize implicit trems tmp");
+        "cannot determine dst row stride to materialize implicit trems tmp");
   }
   return replaceFixedDpsOpWithTmp(
       op, {typedOp.getSrc(), typedOp.getScalar(), Value(), typedOp.getDst()},
@@ -784,6 +1109,20 @@ static LogicalResult materializeTSelTmpOp(pto::TSelOp typedOp,
       op, {typedOp.getMask(), typedOp.getSrc0(), typedOp.getSrc1(), Value(),
            typedOp.getDst()},
       *type, {1, 1, 1, 1, 1}, isA5 ? false : requireExplicitTmp, "tsel");
+}
+
+static LogicalResult materializeTPartSelTmpOp(pto::TPartSelOp typedOp, bool requireExplicitTmp, MLIRContext* ctx)
+{
+    Operation* op = typedOp.getOperation();
+    bool isA5 = pto::getTargetArch(op) == pto::PTOArch::A5;
+    auto type = isA5 ? makeA5PlaceholderTmpType(ctx, typedOp.getDst(), IntegerType::get(ctx, 32)) :
+        makeVecTmpType(ctx, {1, 16}, IntegerType::get(ctx, 32), {1, 16});
+    if (failed(type)) {
+        return typedOp.emitOpError("requires static tile_buf dst to materialize implicit tpartsel tmp");
+    }
+    return replaceFixedDpsOpWithTmp(
+        op, {typedOp.getMask(), typedOp.getSrc0(), typedOp.getSrc1(), Value(), typedOp.getDst()}, *type,
+        {1, 1, 1, 1, 1}, isA5 ? false : requireExplicitTmp, "tpartsel");
 }
 
 static LogicalResult materializeTSelSTmpOp(pto::TSelSOp typedOp,
@@ -877,6 +1216,12 @@ static LogicalResult materializeFixedMandatoryTmp(Operation *op,
         }
         return materializeTSelTmpOp(typedOp, requireExplicitTmp, ctx);
       })
+        .Case<pto::TPartSelOp>([requireExplicitTmp, ctx](auto typedOp) -> LogicalResult {
+            if (typedOp.getTmp()) {
+                return success();
+            }
+            return materializeTPartSelTmpOp(typedOp, requireExplicitTmp, ctx);
+        })
       .Case<pto::TSelSOp>([requireExplicitTmp, ctx](auto typedOp) -> LogicalResult {
         if (typedOp.getTmp()) {
           return success();
@@ -1050,8 +1395,10 @@ struct PTOMaterializeImplicitTmpPass
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PTOMaterializeImplicitTmpPass)
 
   PTOMaterializeImplicitTmpPass() = default;
-  explicit PTOMaterializeImplicitTmpPass(bool requireExplicitTmp)
-      : requireExplicitTmp(requireExplicitTmp) {}
+  PTOMaterializeImplicitTmpPass(bool requireExplicitTmp,
+                                bool materializeA5IndexPlaceholder)
+      : requireExplicitTmp(requireExplicitTmp),
+        materializeA5IndexPlaceholder(materializeA5IndexPlaceholder) {}
 
   StringRef getArgument() const final { return "pto-materialize-implicit-tmp"; }
   StringRef getDescription() const final {
@@ -1136,7 +1483,6 @@ struct PTOMaterializeImplicitTmpPass
   // Materialize implicit tmp for ops with an optional tmp operand.
   LogicalResult materializeOptionalTmpOps() {
     func::FuncOp func = getOperation();
-    MLIRContext *ctx = func.getContext();
     SmallVector<Operation *> optionalTmpOps;
     func.walk([&optionalTmpOps](Operation *op) {
       if (isa<pto::TColSumOp, pto::TQuantOp, pto::TPowOp,
@@ -1147,40 +1493,7 @@ struct PTOMaterializeImplicitTmpPass
     });
 
     for (Operation *op : optionalTmpOps) {
-      LogicalResult result =
-          llvm::TypeSwitch<Operation *, LogicalResult>(op)
-              .Case<pto::TColSumOp>([this, ctx](auto typedOp) {
-                return replaceTColSumWithTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TQuantOp>([this, ctx](auto typedOp) {
-                return replaceTQuantWithTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TPowOp>([this, ctx](auto typedOp) {
-                return replaceTPowWithTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TPowSOp>([this, ctx](auto typedOp) {
-                return replaceTPowSWithTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TSort32Op>([this, ctx](auto typedOp) {
-                return replaceTSort32WithTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TXorOp>([this, ctx](auto typedOp) {
-                return replaceTXorWithTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TXorSOp>([this, ctx](auto typedOp) {
-                return replaceTXorSWithTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TCvtOp>([this, ctx](auto typedOp) {
-                return materializeTCvtTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TMrgSortOp>([this, ctx](auto typedOp) {
-                return materializeTMrgSortTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Case<pto::TGatherOp>([this, ctx](auto typedOp) {
-                return materializeTGatherTmp(typedOp, requireExplicitTmp, ctx);
-              })
-              .Default([](Operation *) { return success(); });
-      if (mlir::failed(result)) {
+      if (mlir::failed(materializeOptionalTmpOp(op, func.getContext()))) {
         return failure();
       }
     }
@@ -1224,13 +1537,32 @@ struct PTOMaterializeImplicitTmpPass
     SmallVector<Operation *> mandatoryTmpOps;
     func.walk([&mandatoryTmpOps](Operation *op) {
       if (isa<pto::TPReluOp, pto::TRemOp, pto::TRemSOp, pto::TSelOp,
-              pto::TSelSOp, pto::TTransOp>(op)) {
+            pto::TPartSelOp, pto::TSelSOp, pto::TTransOp>(op)) {
         mandatoryTmpOps.push_back(op);
       }
     });
     for (Operation *op : mandatoryTmpOps) {
       if (mlir::failed(
               materializeFixedMandatoryTmp(op, requireExplicitTmp, ctx))) {
+        return failure();
+      }
+    }
+    return success();
+  }
+
+  // Lower compare-form tgather scalar kValues into typed K tiles.
+  LogicalResult materializeTGatherKOps() {
+    func::FuncOp func = getOperation();
+    MLIRContext *ctx = func.getContext();
+    SmallVector<Operation *> tgatherOps;
+    func.walk([&tgatherOps](Operation *op) {
+      if (isa<pto::TGatherOp>(op)) {
+        tgatherOps.push_back(op);
+      }
+    });
+    for (Operation *op : tgatherOps) {
+      if (mlir::failed(materializeTGatherKTile(
+              cast<pto::TGatherOp>(op), requireExplicitTmp, ctx))) {
         return failure();
       }
     }
@@ -1245,7 +1577,8 @@ struct PTOMaterializeImplicitTmpPass
           &PTOMaterializeImplicitTmpPass::materializeRowExpandOps,
           &PTOMaterializeImplicitTmpPass::materializeOptionalTmpOps,
           &PTOMaterializeImplicitTmpPass::materializeRowReductionOps,
-          &PTOMaterializeImplicitTmpPass::materializeMandatoryTmpOps}) {
+          &PTOMaterializeImplicitTmpPass::materializeMandatoryTmpOps,
+          &PTOMaterializeImplicitTmpPass::materializeTGatherKOps}) {
       if (mlir::failed((this->*materialize)())) {
         failed = true;
       }
@@ -1257,12 +1590,51 @@ struct PTOMaterializeImplicitTmpPass
   }
 
 private:
+  LogicalResult materializeOptionalTmpOp(Operation *op, MLIRContext *ctx) const {
+    return llvm::TypeSwitch<Operation *, LogicalResult>(op)
+        .Case<pto::TColSumOp>([this, ctx](auto typedOp) {
+          return replaceTColSumWithTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TQuantOp>([this, ctx](auto typedOp) {
+          return replaceTQuantWithTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TPowOp>([this, ctx](auto typedOp) {
+          return replaceTPowWithTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TPowSOp>([this, ctx](auto typedOp) {
+          return replaceTPowSWithTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TSort32Op>([this, ctx](auto typedOp) {
+          return replaceTSort32WithTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TXorOp>([this, ctx](auto typedOp) {
+          return replaceTXorWithTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TXorSOp>([this, ctx](auto typedOp) {
+          return replaceTXorSWithTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TCvtOp>([this, ctx](auto typedOp) {
+          return materializeTCvtTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TMrgSortOp>([this, ctx](auto typedOp) {
+          return materializeTMrgSortTmp(typedOp, requireExplicitTmp, ctx);
+        })
+        .Case<pto::TGatherOp>([this, ctx](auto typedOp) {
+          return materializeTGatherTmp(typedOp, requireExplicitTmp,
+                                       materializeA5IndexPlaceholder, ctx);
+        })
+        .Default([](Operation *) { return success(); });
+  }
+
   bool requireExplicitTmp = false;
+  bool materializeA5IndexPlaceholder = true;
 };
 
 } // namespace
 
 std::unique_ptr<Pass>
-mlir::pto::createPTOMaterializeImplicitTmpPass(bool requireExplicitTmp) {
-  return std::make_unique<PTOMaterializeImplicitTmpPass>(requireExplicitTmp);
+mlir::pto::createPTOMaterializeImplicitTmpPass(
+    bool requireExplicitTmp, bool materializeA5IndexPlaceholder) {
+  return std::make_unique<PTOMaterializeImplicitTmpPass>(
+      requireExplicitTmp, materializeA5IndexPlaceholder);
 }
