@@ -53,6 +53,10 @@ DmaEngine = _export_optional_cext_symbol("DmaEngine")
 DmaSessionType = _export_optional_cext_symbol("DmaSessionType")
 AsyncSessionType = _pto_mod.AsyncSessionType
 AsyncEventType = _pto_mod.AsyncEventType
+UrmaCqePolicy = _pto_mod.UrmaCqePolicy
+UrmaCqePolicyAttr = _pto_mod.UrmaCqePolicyAttr
+AsyncSubmitMode = _pto_mod.AsyncSubmitMode
+AsyncSubmitModeAttr = _pto_mod.AsyncSubmitModeAttr
 PrefetchAsyncContextType = _export_optional_cext_symbol("PrefetchAsyncContextType")
 HiF8Type = _pto_mod.HiF8Type
 HiF8x2Type = _pto_mod.HiF8x2Type
@@ -71,6 +75,10 @@ FenceScope = _pto_mod.FenceScope
 FenceScopeAttr = _pto_mod.FenceScopeAttr
 LoadCachePolicy = _pto_mod.LoadCachePolicy
 LoadCachePolicyAttr = _pto_mod.LoadCachePolicyAttr
+LoadL2Hint = _pto_mod.LoadL2Hint
+LoadL2HintAttr = _pto_mod.LoadL2HintAttr
+StoreL2Hint = _pto_mod.StoreL2Hint
+StoreL2HintAttr = _pto_mod.StoreL2HintAttr
 TileBufConfigAttr = _pto_mod.TileBufConfigAttr
 ConvTileConfigAttr = _pto_mod.ConvTileConfigAttr
 BLayout = _pto_mod.BLayout
@@ -177,15 +185,15 @@ def _default_precision_type_attr(attr_cls, enum_value, loc=None):
 
 def _install_default_precision_type_compat():
     specs = (
-        ("TDivOp", DivPrecisionAttr, DivPrecision.Default),
-        ("TDivSOp", DivPrecisionAttr, DivPrecision.Default),
+        ("TDivOp", DivPrecisionAttr, DivPrecision.Intrinsic),
+        ("TDivSOp", DivPrecisionAttr, DivPrecision.Intrinsic),
         ("TExpOp", ExpPrecisionAttr, ExpPrecision.Default),
         ("TLogOp", LogPrecisionAttr, LogPrecision.Default),
         ("TRecipOp", RecipPrecisionAttr, RecipPrecision.Default),
-        ("TRowExpandDivOp", DivPrecisionAttr, DivPrecision.Default),
+        ("TRowExpandDivOp", DivPrecisionAttr, DivPrecision.Intrinsic),
         ("TRsqrtOp", RsqrtPrecisionAttr, RsqrtPrecision.Default),
         ("TSqrtOp", SqrtPrecisionAttr, SqrtPrecision.Default),
-        ("TColExpandDivOp", DivPrecisionAttr, DivPrecision.Default),
+        ("TColExpandDivOp", DivPrecisionAttr, DivPrecision.Intrinsic),
     )
     for op_name, attr_cls, enum_value in specs:
         op_cls = getattr(_pto_ops_gen, op_name, None)
@@ -226,6 +234,18 @@ def _install_enum_attr_builders():
     def load_cache_policy_attr_builder(value, context=None):
         return LoadCachePolicyAttr.get(value, context)
 
+    def load_l2_hint_attr_builder(value, context=None):
+        return LoadL2HintAttr.get(value, context)
+
+    def store_l2_hint_attr_builder(value, context=None):
+        return StoreL2HintAttr.get(value, context)
+
+    def urma_cqe_policy_attr_builder(value, context=None):
+        return UrmaCqePolicyAttr.get(value, context)
+
+    def async_submit_mode_attr_builder(value, context=None):
+        return AsyncSubmitModeAttr.get(value, context)
+
     _ods_ir.AttrBuilder.insert(
         "PTO_AddressSpaceAttr", address_space_attr_builder, replace=True
     )
@@ -234,6 +254,18 @@ def _install_enum_attr_builders():
     )
     _ods_ir.AttrBuilder.insert(
         "PTO_LoadCachePolicyAttr", load_cache_policy_attr_builder, replace=True
+    )
+    _ods_ir.AttrBuilder.insert(
+        "PTO_LoadL2HintAttr", load_l2_hint_attr_builder, replace=True
+    )
+    _ods_ir.AttrBuilder.insert(
+        "PTO_StoreL2HintAttr", store_l2_hint_attr_builder, replace=True
+    )
+    _ods_ir.AttrBuilder.insert(
+        "PTO_UrmaCqePolicyAttr", urma_cqe_policy_attr_builder, replace=True
+    )
+    _ods_ir.AttrBuilder.insert(
+        "PTO_AsyncSubmitModeAttr", async_submit_mode_attr_builder, replace=True
     )
 
 
@@ -251,6 +283,10 @@ __all__ = [
     "AlignType",
     "AsyncSessionType",
     "AsyncEventType",
+    "UrmaCqePolicy",
+    "UrmaCqePolicyAttr",
+    "AsyncSubmitMode",
+    "AsyncSubmitModeAttr",
     "HiF8Type",
     "HiF8x2Type",
     "F8E8M0Type",
@@ -267,6 +303,10 @@ __all__ = [
     "FenceScopeAttr",
     "LoadCachePolicy",
     "LoadCachePolicyAttr",
+    "LoadL2Hint",
+    "LoadL2HintAttr",
+    "StoreL2Hint",
+    "StoreL2HintAttr",
     "BLayout",
     "BLayoutAttr",
     "SLayout",

@@ -12,7 +12,7 @@
 | 4 | `pto.vmi.vadd` | 3: Eltwise | A | Elementwise add (fp+int unified) |
 | 5 | `pto.vmi.vsub` | 3: Eltwise | A | Elementwise subtract |
 | 6 | `pto.vmi.vmul` | 3: Eltwise | A | Elementwise multiply |
-| 7 | `pto.vmi.vdiv` | 3: Eltwise | A | Elementwise divide (fp only) |
+| 7 | `pto.vmi.vdiv` | 3: Eltwise | A | Elementwise divide |
 | 8 | `pto.vmi.vmax` | 3: Eltwise | A | Elementwise maximum |
 | 9 | `pto.vmi.vmin` | 3: Eltwise | A | Elementwise minimum |
 | 10 | `pto.vmi.vabs` | 3: Eltwise | A | Elementwise absolute value |
@@ -26,7 +26,7 @@
 | 18 | `pto.vmi.vxor` | 3: Eltwise | A | Elementwise bitwise XOR |
 | 19 | `pto.vmi.vnot` | 3: Eltwise | A | Elementwise bitwise NOT |
 | 20 | `pto.vmi.vshl` | 3: Eltwise | A | Elementwise left shift |
-| 21 | `pto.vmi.vshr` | 3: Eltwise | A | Elementwise right shift (arithmetic for signed, logical for unsigned) |
+| 21 | `pto.vmi.vshr` | 3: Eltwise | A | Elementwise right shift (arithmetic for signed, logical for unsigned and signless) |
 | 22 | `pto.vmi.vadds` | 3: Eltwise | A | Vector-scalar add |
 | 23 | `pto.vmi.vmuls` | 3: Eltwise | A | Vector-scalar multiply |
 | 24 | `pto.vmi.vmaxs` | 3: Eltwise | A | Vector-scalar maximum |

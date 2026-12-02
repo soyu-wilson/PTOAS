@@ -115,9 +115,11 @@ static LogicalResult verifyGemvValidShapes(Operation *op, Type lhsTy,
 }
 
 static LogicalResult verifyGemvTileOperandsA2A3(Operation *op, Type lhsTy,
-                                                Type rhsTy, Type dstTy) {
-  if (failed(verifyTileBufCommon(op, lhsTy, "lhs")) ||
-      failed(verifyTileBufCommon(op, rhsTy, "rhs")) ||
+                                                Type rhsTy, Type dstTy,
+                                                bool allowLowPrecision) {
+  if (failed(verifyTileBufCommon(op, lhsTy, "lhs",
+                                 allowLowPrecision)) ||
+      failed(verifyTileBufCommon(op, rhsTy, "rhs", allowLowPrecision)) ||
       failed(verifyAccTileCommon(op, dstTy, "dst"))) {
     return failure();
   }
@@ -136,20 +138,23 @@ static LogicalResult verifyGemvTileOperandsA2A3(Operation *op, Type lhsTy,
                                /*dstMayBeNonTile=*/true);
 }
 static LogicalResult verifyGemvTileOperandsA5(Operation *op, Type lhsTy,
-                                              Type rhsTy, Type dstTy) {
-  if (failed(verifyGemvTileOperandsA2A3(op, lhsTy, rhsTy, dstTy))) {
+                                              Type rhsTy, Type dstTy,
+                                              bool allowLowPrecision) {
+  if (failed(verifyGemvTileOperandsA2A3(op, lhsTy, rhsTy, dstTy,
+                                        allowLowPrecision))) {
     return failure();
   }
-  return verifyMatTileOperandsA5(op, lhsTy, rhsTy, dstTy);
+  return verifyMatTileOperandsA5(op, lhsTy, rhsTy, dstTy, allowLowPrecision);
 }
 
 static LogicalResult verifyGemvTileOperands(Operation *op, Type lhsTy, Type rhsTy,
-                                            Type dstTy) {
+                                            Type dstTy,
+                                            bool allowLowPrecision) {
   switch (getVerifierTargetArch(op)) {
   case VerifierTargetArch::A2A3:
-    return verifyGemvTileOperandsA2A3(op, lhsTy, rhsTy, dstTy);
+    return verifyGemvTileOperandsA2A3(op, lhsTy, rhsTy, dstTy, allowLowPrecision);
   case VerifierTargetArch::A5:
-    return verifyGemvTileOperandsA5(op, lhsTy, rhsTy, dstTy);
+    return verifyGemvTileOperandsA5(op, lhsTy, rhsTy, dstTy, allowLowPrecision);
   }
   return failure();
 }
@@ -260,4 +265,33 @@ static LogicalResult verifyA5MxScaleStorage(Operation *op, Type scaleTy,
     return op->emitOpError()
            << "expects " << scaleName << " to be in the scaling address space";
   return success();
+}
+
+/// Validates the optional `tf32_mode` attribute of the tile-level matmul ops.
+/// Per-operation HF32 rounding is an A5-only feature and only applies to FP32
+/// operands feeding an FP32 accumulator; hif8/fp8/bf16/f16 inputs run through
+/// their own precision channels (for hif8 the MAD family selects CTRL[45]).
+/// An unsupported request is rejected here instead of being silently lowered to
+/// ordinary FP32, which is what the EmitC backend used to do.
+static LogicalResult verifyMatmulTf32Mode(
+    Operation *op, std::optional<pto::Tf32Mode> mode, Type lhsTy, Type rhsTy,
+    Type dstTy)
+{
+    if (!mode) {
+        return success();
+    }
+    if (!isTargetArchA5(op)) {
+        return op->emitOpError()
+            << "expects tf32_mode to be used on A5 targets only";
+    }
+    Type lhsElem = getElemTy(lhsTy);
+    Type rhsElem = getElemTy(rhsTy);
+    Type dstElem = getElemTy(dstTy);
+    if (!lhsElem || !rhsElem || !dstElem || !lhsElem.isF32() ||
+        !rhsElem.isF32() || !dstElem.isF32()) {
+        return op->emitOpError()
+            << "expects f32 lhs/rhs and an f32 accumulator when tf32_mode is"
+            << " set, but got " << lhsElem << ", " << rhsElem << ", " << dstElem;
+    }
+    return success();
 }

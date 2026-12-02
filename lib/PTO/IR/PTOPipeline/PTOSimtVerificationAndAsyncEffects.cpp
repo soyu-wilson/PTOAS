@@ -74,6 +74,53 @@ void ThreadfenceBlockOp::getEffects(
                        SideEffects::DefaultResource::get());
 }
 
+// Lane collectives (vote/shuffle/redux) read the warp's implicit active-lane
+// mask: their result is a function of the lanes that participate in the
+// collective at the execution point, not only of their SSA operands. The mask is
+// implicit machine state, so it is modelled as a dedicated resource instead of
+// an SSA address; nothing in a straight-line region can write it, so the effect
+// only stops transformations that would move a collective across control flow.
+// The read is deliberately not a write: MLIR CSE still merges duplicates inside
+// one block, where the active mask is invariant (issue 1740).
+namespace {
+struct SimtActiveLaneMaskResource final
+    : SideEffects::Resource::Base<SimtActiveLaneMaskResource> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimtActiveLaneMaskResource)
+  StringRef getName() final { return "pto.simt_active_lane_mask"; }
+};
+
+void addActiveLaneMaskRead(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  effects.emplace_back(MemoryEffects::Read::get(),
+                       SimtActiveLaneMaskResource::get());
+}
+} // namespace
+
+#define PTO_LANE_COLLECTIVE_EFFECTS(OP)                                        \
+  void pto::OP::getEffects(                                                    \
+      SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>      \
+          &effects) {                                                          \
+    addActiveLaneMaskRead(effects);                                            \
+  }
+
+PTO_LANE_COLLECTIVE_EFFECTS(VoteAllOp)
+PTO_LANE_COLLECTIVE_EFFECTS(VoteAnyOp)
+PTO_LANE_COLLECTIVE_EFFECTS(VoteUniOp)
+PTO_LANE_COLLECTIVE_EFFECTS(VoteBallotOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ShuffleIdxOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ShuffleUpOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ShuffleDownOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ShuffleBflyOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ReduxAddIOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ReduxAddFOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ReduxMaxIOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ReduxMaxFOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ReduxMinIOp)
+PTO_LANE_COLLECTIVE_EFFECTS(ReduxMinFOp)
+
+#undef PTO_LANE_COLLECTIVE_EFFECTS
+
 static Operation *getLastSimtPayloadOp(KeepOp op) {
   Block *block = op->getBlock();
   bool insideSection =
@@ -185,6 +232,13 @@ static void addReadWriteEffects(MemoryEffectList &effects,
   addEffect(effects, &operand, MemoryEffects::Write::get());
 }
 
+// Asynchronous communication also accesses GM state behind opaque handles
+// and descriptor pointers.
+static void addAsyncMemoryEffects(MemoryEffectList &effects) {
+  effects.emplace_back(MemoryEffects::Read::get());
+  effects.emplace_back(MemoryEffects::Write::get());
+}
+
 static void addOptionalReadWriteEffects(MemoryEffectList &effects,
                                         mlir::MutableOperandRange operands) {
   if (auto it = operands.begin(); it != operands.end())
@@ -209,8 +263,9 @@ static void addAsyncTransferEffects(MemoryEffectList &effects,
                                     OpOperand &session, OpResult event) {
   addEffect(effects, &dst, MemoryEffects::Write::get());
   addEffect(effects, &src, MemoryEffects::Read::get());
-  addEffect(effects, &session, MemoryEffects::Read::get());
+  addReadWriteEffects(effects, session);
   addEffect(effects, event, MemoryEffects::Write::get());
+  addAsyncMemoryEffects(effects);
 }
 
 static void addSyncTransferEffects(MemoryEffectList &effects,
@@ -228,6 +283,38 @@ void BuildAsyncSessionOp::getEffects(
   addEffect(effects, &getScratchMutable(), MemoryEffects::Read::get());
   addEffect(effects, &getWorkspaceMutable(), MemoryEffects::Read::get());
   addEffect(effects, getOperation()->getOpResult(0), MemoryEffects::Write::get());
+}
+
+void pto::BuildUrmaSessionOp::getEffects(MemoryEffectList &effects) {
+  addEffect(effects, &getWorkspaceMutable(), MemoryEffects::Read::get());
+  addGroupEffects(effects, getScratchMutable(), MemoryEffects::Read::get());
+  for (OpResult result : getOperation()->getResults()) {
+    addEffect(effects, result, MemoryEffects::Write::get());
+  }
+}
+
+template <typename TransferOp>
+static void addUrmaDescriptorTransferEffects(TransferOp op, MemoryEffectList& effects)
+{
+    addGroupEffects(effects, op.getSegmentsMutable(), MemoryEffects::Read::get());
+    addReadWriteEffects(effects, op.getSessionMutable());
+    addOptionalReadWriteEffects(effects, op.getScratchMutable());
+    for (OpResult result : op.getOperation()->getResults()) {
+        addEffect(effects, result, MemoryEffects::Write::get());
+    }
+    addAsyncMemoryEffects(effects);
+}
+
+void pto::TPutAsyncGatherOp::getEffects(MemoryEffectList& effects)
+{
+    addGroupEffects(effects, getDestinationsMutable(), MemoryEffects::Read::get());
+    addUrmaDescriptorTransferEffects(*this, effects);
+}
+
+void pto::TGetAsyncScatterOp::getEffects(MemoryEffectList& effects)
+{
+    addGroupEffects(effects, getSourcesMutable(), MemoryEffects::Read::get());
+    addUrmaDescriptorTransferEffects(*this, effects);
 }
 
 void TPutAsyncOp::getEffects(

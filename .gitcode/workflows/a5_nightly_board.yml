@@ -1,0 +1,224 @@
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+
+name: A5 Nightly Board
+
+# A5 (Ascend950) board validation on the GitCode runner pool.
+#
+# Trigger policy: on demand only — `workflow_dispatch`, or the `/a5-board`
+# pull-request comment. There is deliberately no schedule; the production
+# nightly runs on the board host's own timer.
+#
+# The run is self-contained. Everything the driver needs (LLVM/MLIR build,
+# PTOAS build, payload, results) lives in a per-run CI root inside the checkout
+# workspace, so the job requires no pre-populated directory on the runner. The
+# price is a full LLVM/MLIR build on every run (~30-60 minutes); a persistent
+# cache volume would remove that, but it is an optimisation, not a requirement.
+#
+# A full sweep occupies one runner for hours; serialize so two comments, or a
+# comment racing another run, cannot pile onto the same device.
+concurrency:
+  max: 1
+  exceed-action: QUEUE
+  enable: true
+  preemption:
+    enable: true
+    events: [mr_id]
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "Physical A5 NPU id (2 = the card this job reserves; the PR pre-smoke uses 0)"
+        type: string
+        default: "2"
+      skip_cases:
+        description: "Extra comma/space separated testcase names to skip"
+        type: string
+        default: ""
+      run_only_cases:
+        description: "Comma/space separated testcase names to run (empty = all A5 cases)"
+        type: string
+        default: ""
+      pto_isa_commit:
+        description: "pto-isa ref to pin; empty tracks the newest pto-isa master (PTO_ISA_TRACK_LATEST=0 uses the repository pin)"
+        type: string
+        default: ""
+  # `/a5-board` on any pull request starts the same job. The comment carries no
+  # inputs, so the run uses the defaults above.
+  pull_request_comment:
+    types: [created]
+    branches: [ '**' ]
+    comments: [ '^(?:\/)?a5-board' ]
+
+env:
+  # Step `if` expressions cannot read vars.* in GitCode; mirror the variable
+  # into env and test env.* instead.
+  A5_BOARD_OBS_UPLOAD: ${{ vars.A5_BOARD_OBS_UPLOAD }}
+
+jobs:
+  a5-board:
+    permissions:
+      repository: read
+      id-token: write
+    name: A5 board validation
+    # GitCode selects the board slot by label: npu=<devices>, smoke=<slot>.
+    # The A5 slot is smoke=501 and the board has four devices, so npu=4.
+    runs-on: ['self-hosted', 'npu=4', 'smoke=501']
+    # A cold run spends ~1 h on LLVM/MLIR plus the PTOAS build and the sweep.
+    timeout-minutes: 600
+
+    steps:
+      - name: Checkout
+        identifier: process_checkout
+        uses: checkout
+        with:
+          ref: ${{ atomgit.sha }}
+          token: ${{ secrets.GIT_TOKEN }}
+
+      - name: Prepare the per-run CI root
+        env:
+          GIT_TOKEN: ${{ secrets.GIT_TOKEN }}
+        run: |
+          set -euo pipefail
+          workspace="${{ steps.process_checkout.outputs.path }}"
+          [[ -n "${workspace}" ]] || workspace="${PWD}"
+          ci_root="${workspace}/.ci-root"
+          mkdir -p "${ci_root}/logs" "${ci_root}/locks" "${ci_root}/state" "${ci_root}/3rd-party"
+          echo "CI_ROOT=${ci_root}"
+
+          echo "local time: $(date +'%F %T %Z')"
+          uname -a
+          nproc
+          npu-smi info | head -40 || true
+          cat /usr/local/Ascend/driver/version.info 2>/dev/null | head -8 || true
+
+          # Fail fast on an incomplete deployment instead of after a long build.
+          command -v npu-smi >/dev/null || { echo "ERROR: npu-smi is missing" >&2; exit 1; }
+          compgen -G "/dev/davinci[0-9]*" >/dev/null || { echo "ERROR: no /dev/davinciN device node" >&2; exit 1; }
+          command -v python3 >/dev/null || { echo "ERROR: python3 is missing" >&2; exit 1; }
+
+          # A cold run materialises LLVM (~6 GiB), the PTOAS build, the payload
+          # and the npu-validation tree; keep a wide margin over the 30 GiB the
+          # driver's own preflight wants. `stat -f` is used instead of `df`
+          # because the shared runner image has returned non-numeric `df`
+          # columns before (the A3 workflows hit the same thing).
+          if ! stat_output="$(stat -f -c '%a %S' "${workspace}" 2>&1)"; then
+            echo "ERROR: stat -f failed for ${workspace}: ${stat_output}" >&2
+            exit 1
+          fi
+          read -r avail_blocks block_size <<< "${stat_output}"
+          if [[ ! "${avail_blocks}" =~ ^[0-9]+$ || ! "${block_size}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: unexpected stat -f output for ${workspace}: ${stat_output}" >&2
+            exit 1
+          fi
+          free_kb=$(( avail_blocks * block_size / 1024 ))
+          if (( free_kb < 52428800 )); then
+            echo "ERROR: ${workspace} has less than 50 GiB free; a cold build will not fit" >&2
+            exit 1
+          fi
+
+          # Git credentials: `oauth2:<token>` authenticates GitCode without a
+          # username. The driver requires this file to exist when
+          # PTOAS_GIT_CREDENTIALS_FILE points at it, and never falls back to an
+          # inherited helper.
+          if [[ -z "${GIT_TOKEN:-}" ]]; then
+            echo "ERROR: secrets.GIT_TOKEN is empty" >&2
+            exit 1
+          fi
+          umask 077
+          printf 'https://oauth2:%s@gitcode.com\n' "${GIT_TOKEN}" > "${ci_root}/.git-credentials"
+          chmod 600 "${ci_root}/.git-credentials"
+
+          # Driver and build dependencies. The versions match the combination
+          # validated on the board (docs/ci/a5-nightly-board.md, one-time setup);
+          # numpy 2.x is not used because the samples were validated on 1.26.4.
+          if [[ ! -x "${ci_root}/venv/bin/python3" ]]; then
+            python3 -m venv "${ci_root}/venv"
+            "${ci_root}/venv/bin/pip" install --disable-pip-version-check \
+              "numpy==1.26.4" "pybind11==2.13.6"
+          fi
+
+          # cann-cmake is a public repository; pre-cloning it avoids a
+          # CMake-time clone. A failure only costs the clone later.
+          if [[ ! -f "${ci_root}/3rd-party/cann-cmake/third_party/llvm.cmake" ]]; then
+            git clone --depth 1 -b master-055 \
+              https://gitcode.com/cann/cmake.git "${ci_root}/3rd-party/cann-cmake" \
+              || echo "WARNING: cann-cmake pre-clone failed; the build will clone it" >&2
+          fi
+
+          df -h "${ci_root}"
+
+      - name: Run A5 board validation
+        timeout-minutes: 540
+        env:
+          A5_FEISHU_WEBHOOK_URL: ${{ secrets.A5_FEISHU_WEBHOOK_URL }}
+          A5_FEISHU_SECRET: ${{ secrets.A5_FEISHU_SECRET }}
+          PTOAS_GIT_CREDENTIALS_FILE: ${{ steps.process_checkout.outputs.path }}/.ci-root/.git-credentials
+          PTOAS_CI_RUN_URL: https://gitcode.com/cann/pto-as/actions/runs/${{ atomgit.workflow_run_id }}
+          PTOAS_CI_COMMIT_SHA: ${{ atomgit.sha }}
+          INPUT_DEVICE: ${{ inputs.device }}
+          PTOAS_A5_DEVICE_ID: ${{ vars.PTOAS_A5_DEVICE_ID }}
+          INPUT_SKIP_CASES: ${{ inputs.skip_cases }}
+          INPUT_RUN_ONLY_CASES: ${{ inputs.run_only_cases }}
+          INPUT_PTO_ISA_COMMIT: ${{ inputs.pto_isa_commit }}
+        run: |
+          set -euo pipefail
+          workspace="${{ steps.process_checkout.outputs.path }}"
+          [[ -n "${workspace}" ]] || workspace="${PWD}"
+          ci_root="${workspace}/.ci-root"
+          # The CI root is per-run, so the run never owns the host timer's
+          # state file; record it as a manual run. `--no-sync` keeps the build in
+          # the checkout the workflow already selected instead of rsyncing it
+          # into the CI root (which would need rsync on the runner).
+          args=(--workspace "${workspace}" --ci-root "${ci_root}" --scope manual --no-sync)
+          # A comment-triggered run carries no inputs, so the fallback must land
+          # on card 2: the driver's own pick is the first idle card (0), which
+          # the PR pre-smoke (`run_remote_npu_validation.sh`, DEVICE_ID unset ->
+          # 0) would then fight over.
+          device="${INPUT_DEVICE:-${PTOAS_A5_DEVICE_ID:-2}}"
+          if [[ -n "${device}" ]]; then
+            args+=(--device "${device}")
+          fi
+          if [[ -n "${INPUT_SKIP_CASES:-}" ]]; then
+            args+=(--skip-cases "${INPUT_SKIP_CASES}")
+          fi
+          if [[ -n "${INPUT_RUN_ONLY_CASES:-}" ]]; then
+            args+=(--run-only "${INPUT_RUN_ONLY_CASES}")
+          fi
+          if [[ -n "${INPUT_PTO_ISA_COMMIT:-}" ]]; then
+            args+=(--pto-isa-commit "${INPUT_PTO_ISA_COMMIT}")
+          fi
+          bash "${workspace}/.gitcode/scripts/a5_board_nightly.sh" "${args[@]}"
+
+      # The validation step alone may run 540 minutes, longer than the 3600s
+      # OIDC credential, so exchange it right before the upload.
+      - name: oidc_auth
+        if: ${{ always() && env.A5_BOARD_OBS_UPLOAD == 'true' }}
+        uses: huaweicloud-oidc-auth
+        with:
+          audience: ${{ secrets.audience }}
+          agency_urn: ${{ secrets.agency_urn }}
+          provider_urn: ${{ secrets.provider_urn }}
+          region: cn-north-4
+          duration: 3600
+
+      - name: Upload board logs
+        if: ${{ always() && env.A5_BOARD_OBS_UPLOAD == 'true' }}
+        uses: obs-upload
+        with:
+          endpoint: "https://obs.cn-north-4.myhuaweicloud.com"
+          bucket: "ascend-ci"
+          artifact-path: |
+            ${{ steps.process_checkout.outputs.path }}/.ci-root/work/latest-artifacts/remote_npu_validation_results.tsv
+            ${{ steps.process_checkout.outputs.path }}/.ci-root/work/latest-artifacts/board-validation.log
+            ${{ steps.process_checkout.outputs.path }}/.ci-root/work/latest-artifacts/sample-build.log
+            ${{ steps.process_checkout.outputs.path }}/.ci-root/work/latest-artifacts/summary.md
+            ${{ steps.process_checkout.outputs.path }}/.ci-root/work/latest-artifacts/nightly.log
+            ${{ steps.process_checkout.outputs.path }}/.ci-root/work/latest-artifacts/not-generated.tsv
+          object-prefix: pto-as/a5-nightly-board/${{ atomgit.workflow_run_id }}/

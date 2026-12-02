@@ -8,6 +8,9 @@
 
 // Included by PTO.cpp as part of the PTO IR implementation translation unit.
 
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "llvm/ADT/DenseSet.h"
+
 mlir::LogicalResult mlir::pto::TPowSOp::verify() {
   Type dstTy = getDst().getType();
   FailureOr<Type> elem = verifyRowMajorScalarTileCommon(
@@ -53,7 +56,7 @@ static std::optional<int64_t> getElemBytes(Type elemTy) {
     if (ft.isF64()) {
         return mlir::pto::kValue8;
     }
-    return std::nullopt;
+    // 8-bit float kinds fall through to the shared storage-width utility.
   }
   if (auto it = dyn_cast<IntegerType>(elemTy)) {
     int64_t bits = it.getWidth();
@@ -62,26 +65,13 @@ static std::optional<int64_t> getElemBytes(Type elemTy) {
     }
     return std::max<int64_t>(1, bits / mlir::pto::kValue8);
   }
-  return std::nullopt;
-}
-
-static bool isLocallyBoundTileSource(Value value) {
-  if (!value || isa<BlockArgument>(value)) {
-    return false;
+  // Low-precision PTO element types (f8*, hif8, f4-packed, *x2) report their
+  // storage width through the shared utility.
+  int64_t bits = mlir::pto::getPTOStorageElemBitWidth(elemTy);
+  if (bits <= 0) {
+    return std::nullopt;
   }
-
-  if (isa<AllocTileOp, DeclareTileOp>(value.getDefiningOp())) {
-    return true;
-  }
-
-  if (auto bitcast = value.getDefiningOp<BitcastOp>()) {
-    return isLocallyBoundTileSource(bitcast.getSrc());
-  }
-  if (auto reshape = value.getDefiningOp<TReshapeOp>()) {
-    return isLocallyBoundTileSource(reshape.getSrc());
-  }
-
-  return false;
+  return std::max<int64_t>(1, bits / mlir::pto::kValue8);
 }
 
 static std::optional<int64_t> getConstIndexLike(Value v) {
@@ -128,10 +118,10 @@ mlir::LogicalResult mlir::pto::SetValidShapeOp::verify() {
 
   shape.assign(srcTy.getShape().begin(), srcTy.getShape().end());
 
-  if (!isLocallyBoundTileSource(getSource())) {
+  if (!isLocallyBoundTile(getSource())) {
     return emitOpError(
-        "requires a locally bound tile source; function arguments/results "
-        "are unsupported");
+        "requires a locally bound tile source (alloc_tile/declare_tile/tpop "
+        "results or supported local views/selections)");
   }
 
   auto checkDim = [this, &shape](Value operand, unsigned dimIdx,
@@ -174,52 +164,212 @@ mlir::LogicalResult mlir::pto::GetValidShapeOp::verify() {
 }
 
 
-mlir::LogicalResult mlir::pto::TReshapeOp::verify() {
-  Type ts = getSrc().getType();
-  Type tr = getResult().getType();
-  auto srcTb = dyn_cast<pto::TileBufType>(ts);
-  auto dstTb = dyn_cast<pto::TileBufType>(tr);
-  if (!srcTb || !dstTb) {
-    return emitOpError("expects src/result to be !pto.tile_buf types");
+// Tile-config constraints of the E8M0 scale transpose view: mat storage,
+// compact=null, fractal=32, and the two tiles swap RR <-> CC wholesale.
+static LogicalResult verifyMxScaleTReshapeConfig(TReshapeOp op,
+                                                 TileBufType srcTb,
+                                                 TileBufType dstTb) {
+  auto loc = getPTOMemorySpaceEnum(srcTb);
+  if (!loc || *loc != pto::AddressSpace::MAT) {
+    return op.emitOpError("expects E8M0 scale treshape to use mat storage");
   }
+  if (srcTb.getCompactModeI32() !=
+          static_cast<int32_t>(pto::CompactMode::Null) ||
+      dstTb.getCompactModeI32() !=
+          static_cast<int32_t>(pto::CompactMode::Null)) {
+    return op.emitOpError("expects E8M0 scale treshape to use compact=null");
+  }
+  if (srcTb.getSFractalSizeI32() != mlir::pto::kValue32 ||
+      dstTb.getSFractalSizeI32() != mlir::pto::kValue32) {
+    return op.emitOpError("expects E8M0 scale treshape to use fractal=32");
+  }
+  auto isRR = [](TileBufType tb) {
+    return tb.getBLayoutValueI32() ==
+               static_cast<int32_t>(pto::BLayout::RowMajor) &&
+           tb.getSLayoutValueI32() ==
+               static_cast<int32_t>(pto::SLayout::RowMajor);
+  };
+  auto isCC = [](TileBufType tb) {
+    return tb.getBLayoutValueI32() ==
+               static_cast<int32_t>(pto::BLayout::ColMajor) &&
+           tb.getSLayoutValueI32() ==
+               static_cast<int32_t>(pto::SLayout::ColMajor);
+  };
+  if (!((isRR(srcTb) && isCC(dstTb)) ||
+        (isCC(srcTb) && isRR(dstTb)))) {
+    return op.emitOpError(
+        "expects E8M0 scale treshape to transpose RR and CC layouts");
+  }
+  if (srcTb.getShape()[0] != dstTb.getShape()[1] ||
+      srcTb.getShape()[1] != dstTb.getShape()[0]) {
+    return op.emitOpError(
+        "expects E8M0 scale treshape to transpose the physical shape");
+  }
+  return success();
+}
 
-  if (failed(verifyTileBufCommon(*this, ts, "src")) ||
-      failed(verifyTileBufCommon(*this, tr, "dst"))) {
+static LogicalResult verifyMxScaleTReshapeA5(TReshapeOp op, TileBufType srcTb,
+                                             TileBufType dstTb) {
+  if (failed(verifyMxScaleTReshapeConfig(op, srcTb, dstTb))) {
     return failure();
   }
-
-  if (srcTb.getMemorySpace() != dstTb.getMemorySpace()) {
-    return emitOpError("expects src and dst to use the same loc");
+  if (failed(verifyTileBufLayoutConstraints(op, srcTb, "src")) ||
+      failed(verifyTileBufLayoutConstraints(op, dstTb, "dst"))) {
+    return failure();
   }
-
-  Type srcElem = srcTb.getElementType();
-  Type dstElem = dstTb.getElementType();
-  auto srcElemBytes = getElemBytes(srcElem);
-  auto dstElemBytes = getElemBytes(dstElem);
-  if (!srcElem || !dstElem || !srcElemBytes.has_value() || !dstElemBytes.has_value()) {
-    return emitOpError("failed to get element byte width for src/dst");
+  // TRESHAPE aliases the whole buffer; the result type initializes its valid
+  // extents. The source may instead have alloc_tile runtime valid operands.
+  auto dstValid = dstTb.getValidShape();
+  if (dstValid[0] <= 0 || dstValid[1] <= 0) {
+    return op.emitOpError(
+        "expects E8M0 scale treshape result valid extents to be positive and static");
   }
-
-  auto srcNumel = getStaticNumElements(getShapeVec(ts));
-  auto dstNumel = getStaticNumElements(getShapeVec(tr));
-  if (!srcNumel.has_value() || !dstNumel.has_value()) {
-    return emitOpError("expects static shapes for treshape");
-  }
-
-  if (srcElemBytes.value() * srcNumel.value() !=
-      dstElemBytes.value() * dstNumel.value()) {
-    return emitOpError("expects src and dst to have the same total byte size");
-  }
-
-  bool srcBoxed =
-      srcTb.getSLayoutValueI32() != static_cast<int32_t>(pto::SLayout::NoneBox);
-  bool dstBoxed =
-      dstTb.getSLayoutValueI32() != static_cast<int32_t>(pto::SLayout::NoneBox);
-  if (srcBoxed != dstBoxed) {
-    return emitOpError("cannot reshape between boxed and non-boxed tile layouts");
-  }
-
   return success();
+}
+
+static LogicalResult verifyMxScaleTReshape(TReshapeOp op, TileBufType srcTb,
+                                           TileBufType dstTb) {
+  auto verifyA2A3 = [&op]() -> LogicalResult {
+    return op.emitOpError("expects E8M0 scale treshape to target A5");
+  };
+  auto verifyA5 = [&op, &srcTb, &dstTb]() -> LogicalResult {
+    return verifyMxScaleTReshapeA5(op, srcTb, dstTb);
+  };
+  return dispatchVerifierByArch(op.getOperation(), verifyA2A3, verifyA5);
+}
+
+// Tile-config constraints of the packed E8M0 scale storage view: vec storage
+// and byte-preserving views on either side of the boxed/non-boxed boundary.
+static LogicalResult verifyPackedE8M0ScaleViewA5(TReshapeOp op,
+    TileBufType srcTb, TileBufType dstTb)
+{
+    auto loc = getPTOMemorySpaceEnum(srcTb);
+    if (!loc || *loc != pto::AddressSpace::VEC) {
+        return op.emitOpError(
+            "expects packed E8M0 scale treshape to use vec storage");
+    }
+    if (failed(verifyTileBufLayoutConstraints(op, srcTb, "src"))) {
+        return failure();
+    }
+    if (failed(verifyTileBufLayoutConstraints(op, dstTb, "dst"))) {
+        return failure();
+    }
+    // TRESHAPE aliases the whole buffer; the result type initializes its valid
+    // extents, mirroring the E8M0 scale transpose view.
+    auto dstValid = dstTb.getValidShape();
+    if (dstValid[0] <= 0 || dstValid[1] <= 0) {
+        return op.emitOpError(
+            "expects packed E8M0 scale treshape result valid extents to be "
+            "positive and static");
+    }
+    return success();
+}
+
+static LogicalResult verifyPackedE8M0ScaleViewTReshape(TReshapeOp op,
+    TileBufType srcTb, TileBufType dstTb)
+{
+    auto verifyA2A3 = [&op]() -> LogicalResult {
+        return op.emitOpError(
+            "expects packed E8M0 scale treshape to target A5");
+    };
+    auto verifyA5 = [op, srcTb, dstTb]() -> LogicalResult {
+        return verifyPackedE8M0ScaleViewA5(op, srcTb, dstTb);
+    };
+    return dispatchVerifierByArch(op.getOperation(), verifyA2A3, verifyA5);
+}
+
+// Shared treshape prechecks: common tile verification (byte-preserving
+// low-precision views are accepted; the element-width query covers every
+// low-precision storage width), matching storage, resolvable element byte
+// widths, static shapes, and equal total byte size.
+static LogicalResult verifyTReshapeBasics(TReshapeOp op, TileBufType srcTb,
+    TileBufType dstTb)
+{
+    Type ts = op.getSrc().getType();
+    Type tr = op.getResult().getType();
+    Type srcElem = srcTb.getElementType();
+    Type dstElem = dstTb.getElementType();
+    const bool allowLowPrecision = true;
+    bool srcCommon = succeeded(
+        verifyTileBufCommon(op, ts, "src", allowLowPrecision));
+    bool dstCommon = succeeded(
+        verifyTileBufCommon(op, tr, "dst", allowLowPrecision));
+    if (!srcCommon || !dstCommon) {
+        return failure();
+    }
+
+    bool sameSpace = srcTb.getMemorySpace() == dstTb.getMemorySpace();
+    if (!sameSpace) {
+        return op.emitOpError("expects src and dst to use the same loc");
+    }
+
+    auto srcElemBytes = getElemBytes(srcElem);
+    auto dstElemBytes = getElemBytes(dstElem);
+    bool elemBytesKnown = srcElem && dstElem &&
+        srcElemBytes.has_value() && dstElemBytes.has_value();
+    if (!elemBytesKnown) {
+        return op.emitOpError("failed to get element byte width for src/dst");
+    }
+
+    auto srcNumel = getStaticNumElements(getShapeVec(ts));
+    auto dstNumel = getStaticNumElements(getShapeVec(tr));
+    bool staticShapes = srcNumel.has_value() && dstNumel.has_value();
+    if (!staticShapes) {
+        return op.emitOpError("expects static shapes for treshape");
+    }
+
+    bool sameTotalBytes = srcElemBytes.value() * srcNumel.value() ==
+        dstElemBytes.value() * dstNumel.value();
+    if (!sameTotalBytes) {
+        return op.emitOpError(
+            "expects src and dst to have the same total byte size");
+    }
+    return success();
+}
+
+mlir::LogicalResult mlir::pto::TReshapeOp::verify()
+{
+    Type ts = getSrc().getType();
+    Type tr = getResult().getType();
+    auto srcTb = dyn_cast<pto::TileBufType>(ts);
+    auto dstTb = dyn_cast<pto::TileBufType>(tr);
+    if (!srcTb || !dstTb) {
+        return emitOpError("expects src/result to be !pto.tile_buf types");
+    }
+
+    if (failed(verifyTReshapeBasics(*this, srcTb, dstTb))) {
+        return failure();
+    }
+
+    Type srcElem = srcTb.getElementType();
+    Type dstElem = dstTb.getElementType();
+    bool srcBoxed = srcTb.getSLayoutValueI32() !=
+        static_cast<int32_t>(pto::SLayout::NoneBox);
+    bool dstBoxed = dstTb.getSLayoutValueI32() !=
+        static_cast<int32_t>(pto::SLayout::NoneBox);
+    // MX E8M0 scales are byte payloads: flat Vec views over packed scale tiles
+    // cross the boxed/non-boxed boundary while preserving bytes, so this
+    // specific crossing is allowed to alias the bytes.
+    const bool isMxScale = isPTOF8E8M0Type(srcElem) && srcElem == dstElem;
+    const bool isPackedE8M0ScaleView = isMxScale && srcBoxed != dstBoxed;
+    if (srcBoxed != dstBoxed && !isPackedE8M0ScaleView) {
+        return emitOpError(
+            "cannot reshape between boxed and non-boxed tile layouts");
+    }
+
+    // E8M0 scale codes are plain bytes in vec storage, so a vec view of them
+    // only aliases the bytes whether or not it crosses the boxed boundary.
+    // The mat transpose view keeps its dedicated constraints.
+    auto srcLoc = getPTOMemorySpaceEnum(srcTb);
+    const bool isVecMxScaleView =
+        isMxScale && srcLoc && *srcLoc == pto::AddressSpace::VEC;
+    if (isMxScale && !isPackedE8M0ScaleView && !isVecMxScaleView) {
+        return verifyMxScaleTReshape(*this, srcTb, dstTb);
+    }
+    if (isPackedE8M0ScaleView || isVecMxScaleView) {
+        return verifyPackedE8M0ScaleViewTReshape(*this, srcTb, dstTb);
+    }
+    return success();
 }
 
 static LogicalResult verifyNumericBitcastOperands(Operation *op, Type srcType,

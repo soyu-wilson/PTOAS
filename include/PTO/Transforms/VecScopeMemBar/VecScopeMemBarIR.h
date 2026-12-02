@@ -9,6 +9,8 @@
 #ifndef PTO_TRANSFORMS_VECSCOPEMEMBAR_VECSCOPEMEMBARIR_H
 #define PTO_TRANSFORMS_VECSCOPEMEMBAR_VECSCOPEMEMBARIR_H
 
+#include "PTO/Support/CodeConstants.h"
+#include "PTO/Analysis/PTOMemoryAccessAnalysis.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Value.h"
@@ -26,8 +28,6 @@ enum class VecScopeNodeKind {
     ExistingBarrier,
 };
 
-enum class VecScopeAccessUnit { Vector, Scalar };
-
 struct VecScopeLoopInfo {
     unsigned id = 0;
     scf::ForOp op;
@@ -43,28 +43,8 @@ struct VecScopeScheduleNode {
     Operation* op = nullptr;
     SmallVector<unsigned> children;
     std::optional<unsigned> parent;
-    SmallVector<unsigned, 2> schedulePath;
+    SmallVector<unsigned, mlir::pto::kValue2> schedulePath;
 };
-
-bool isUBBackedType(Type type);
-
-bool isUBVectorStore(Operation* op);
-
-bool isUBVectorLoad(Operation* op);
-
-bool isUBVectorMemoryOp(Operation* op);
-
-bool isUBScalarMemoryOp(Operation* op);
-
-bool isUBScalarStore(Operation* op);
-
-bool isUBScalarLoad(Operation* op);
-
-bool isUBMemoryOp(Operation* op);
-
-SmallVector<Value, 2> getStoredValues(Operation* storeOp);
-
-SmallVector<Value, 2> getLoadedValues(Operation* loadOp);
 
 } // namespace mlir::pto::vecscopemembar
 

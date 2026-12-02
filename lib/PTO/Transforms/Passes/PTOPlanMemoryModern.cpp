@@ -11,6 +11,7 @@
 #include <limits>
 #include <tuple>
 #include "PTO/IR/PTOMultiBuffer.h"
+#include "PTO/IR/TileProvenance.h"
 #include "PTO/IR/PTOTypeUtils.h"
 #include "PTO/Support/CodeConstants.h"
 #include "PTO/Transforms/Passes.h"
@@ -151,7 +152,8 @@ static bool isIgnoredA5TmpOperandUse(OpOperand &use) {
   }
 
   if (isNameIn(name, {"pto.trowargmax", "pto.trowargmin", "pto.trowmax",
-                     "pto.trowmin", "pto.trowsum", "pto.trowprod"})) {
+                     "pto.trowmin", "pto.trowsum", "pto.trowprod",
+                     "pto.tcolargmax", "pto.tcolargmin"})) {
     return operandNo == 1;
   }
 
@@ -227,10 +229,9 @@ static FailureOr<uint64_t> computeTileBufBytes(TileBufType type) {
 
   if (type.getCompactModeI32() ==
       static_cast<int32_t>(CompactMode::RowPlusOne)) {
-    if (shape.size() != 2 ||
-        llvm::is_contained(shape, ShapedType::kDynamic)) {
-      return failure();
-    }
+      if (shape.size() != mlir::pto::kValue2 || llvm::is_contained(shape, ShapedType::kDynamic)) {
+          return failure();
+      }
 
     bool rowMajor = type.getBLayoutValueI32() ==
                     static_cast<int32_t>(BLayout::RowMajor);
@@ -307,7 +308,7 @@ static InplacePolicy getInplacePolicy(Operation *op) {
   policy.notInplaceSafe = isOneOf(
       name, {
                 "pto.tands",      "pto.tconcat",
-                "pto.tconcatidx", "pto.tfmod",
+                "pto.tconcatidx", "pto.tdequant",        "pto.tfmod",
                 "pto.tfmods",     "pto.tgather",         "pto.tmrgsort",
                 "pto.tors",       "pto.trecip",          "pto.trsqrt",
                 "pto.tsort32",    "pto.ttrans",          "pto.trowargmax",
@@ -1038,7 +1039,12 @@ struct PlannerAnalysis {
 
   // Root aliasing: propagate roots through value-forwarding ops.
   void recordRootAliases(Operation *op) {
-    if (auto multiGet = dyn_cast<pto::MultiTileGetOp>(op)) {
+    if (op->getNumResults() == 1 && getTileViewSource(op->getResult(0))) {
+      Value result = op->getResult(0);
+      Value source = getTileViewSource(result);
+      setRoots(result, getRoots(source));
+      propagateSplitTpopDerived(result, ValueRange{source});
+    } else if (auto multiGet = dyn_cast<pto::MultiTileGetOp>(op)) {
       setRoots(multiGet.getResult(), getRoots(multiGet.getSource()));
       propagateSplitTpopDerived(multiGet.getResult(),
                                 ValueRange{multiGet.getSource()});
@@ -1049,18 +1055,6 @@ struct PlannerAnalysis {
       propagateSplitTpopDerived(select.getResult(),
                                 ValueRange{select.getTrueValue(),
                                            select.getFalseValue()});
-    } else if (auto subview = dyn_cast<pto::SubViewOp>(op)) {
-      setRoots(subview.getResult(), getRoots(subview.getSource()));
-      propagateSplitTpopDerived(subview.getResult(),
-                                ValueRange{subview.getSource()});
-    } else if (auto bitcast = dyn_cast<pto::BitcastOp>(op)) {
-      setRoots(bitcast.getResult(), getRoots(bitcast.getSrc()));
-      propagateSplitTpopDerived(bitcast.getResult(),
-                                ValueRange{bitcast.getSrc()});
-    } else if (auto reshape = dyn_cast<pto::TReshapeOp>(op)) {
-      setRoots(reshape.getResult(), getRoots(reshape.getSrc()));
-      propagateSplitTpopDerived(reshape.getResult(),
-                                ValueRange{reshape.getSrc()});
     } else if (auto branchOp = dyn_cast<RegionBranchOpInterface>(op)) {
       seedRegionBranchEntryAliases(branchOp);
     }
@@ -1150,7 +1144,8 @@ struct PlannerAnalysis {
 
         if (auto allocTile = dyn_cast<pto::AllocTileOp>(op)) {
           if (!allocTile.getAddr()) {
-            if (isA5IgnoredTmpAlloc(allocTile)) {
+            bool isIgnoredTmp = isA5IgnoredTmpAlloc(allocTile);
+            if (isIgnoredTmp) {
               continue;
             }
             registerRootAlloc(op, allocTile.getResult(), index);
@@ -1850,7 +1845,8 @@ static LogicalResult verifyNoUnplannedAllocTile(func::FuncOp func) {
     if (op->use_empty()) {
       return;
     }
-    if (isA5IgnoredTmpAlloc(op)) {
+    bool isIgnoredTmp = isA5IgnoredTmpAlloc(op);
+    if (isIgnoredTmp) {
       return;
     }
     op.emitError("PTOPlanMemory failed to assign an address to pto.alloc_tile");

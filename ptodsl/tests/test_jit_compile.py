@@ -1416,6 +1416,173 @@ def tile_surface_window_matmul_probe():
     pto.tile.matmul_acc(acc_prev, lhs_l0a, rhs_l0b, acc_out)
 
 
+@pto.jit(target="a5")
+def tile_matmul_bias_probe():
+    lhs_l0a = pto.alloc_tile(
+        shape=[16, 16],
+        dtype=pto.bf16,
+        memory_space=pto.MemorySpace.LEFT,
+        blayout="ColMajor",
+        slayout="RowMajor",
+        valid_shape=[16, 16],
+    )
+    rhs_l0b = pto.alloc_tile(
+        shape=[16, 16],
+        dtype=pto.bf16,
+        memory_space=pto.MemorySpace.RIGHT,
+        blayout="RowMajor",
+        slayout="ColMajor",
+        valid_shape=[16, 16],
+    )
+    bias_bt = pto.alloc_tile(
+        shape=[1, 16],
+        dtype=pto.f32,
+        memory_space=pto.MemorySpace.BIAS,
+        valid_shape=[1, 16],
+    )
+    acc_l0c = pto.alloc_tile(
+        shape=[16, 16],
+        dtype=pto.f32,
+        memory_space=pto.MemorySpace.ACC,
+        blayout="ColMajor",
+        slayout="RowMajor",
+        valid_shape=[16, 16],
+    )
+    pto.tile.matmul_bias(lhs_l0a, rhs_l0b, bias_bt, acc_l0c)
+
+
+@pto.jit(target="a5")
+def tile_native_ternary_probe():
+    a = pto.alloc_tile(shape=[16, 16], dtype=pto.f16, valid_shape=[16, 16])
+    b = pto.alloc_tile(shape=[16, 16], dtype=pto.f16, valid_shape=[16, 16])
+    c = pto.alloc_tile(shape=[16, 16], dtype=pto.f16, valid_shape=[16, 16])
+    d = pto.alloc_tile(shape=[16, 16], dtype=pto.f16, valid_shape=[16, 16])
+    pto.tile.addc(a, b, c, d)
+    pto.tile.subc(a, b, c, d)
+    pto.tile.addsc(a, 2.0, b, d)
+    pto.tile.subsc(a, 2.0, b, d)
+    pto.tile.axpy(a, 3.0, d)
+
+
+@pto.jit(target="a5")
+def tile_native_pow_probe():
+    base = pto.alloc_tile(shape=[1, 16], dtype=pto.f32, valid_shape=[1, 16])
+    exp = pto.alloc_tile(shape=[1, 16], dtype=pto.f32, valid_shape=[1, 16])
+    tmp = pto.alloc_tile(shape=[1, 16], dtype=pto.f32, valid_shape=[1, 16])
+    dst = pto.alloc_tile(shape=[1, 16], dtype=pto.f32, valid_shape=[1, 16])
+    src = pto.alloc_tile(shape=[1, 16], dtype=pto.f32, valid_shape=[1, 16])
+    pto.tile.pow(base, exp, dst, tmp=tmp)
+    pto.tile.pows(src, 2.0, dst, tmp=tmp, precision="high_precision")
+
+
+@pto.jit(target="a5")
+def tile_native_rearrange_probe():
+    s0 = pto.alloc_tile(shape=[2, 128], dtype=pto.f16, valid_shape=[2, 128])
+    s1 = pto.alloc_tile(shape=[2, 128], dtype=pto.f16, valid_shape=[2, 128])
+    d0 = pto.alloc_tile(shape=[2, 128], dtype=pto.f16, valid_shape=[2, 128])
+    d1 = pto.alloc_tile(shape=[2, 128], dtype=pto.f16, valid_shape=[2, 128])
+    h0 = pto.alloc_tile(shape=[2, 64], dtype=pto.f16, valid_shape=[2, 64])
+    h1 = pto.alloc_tile(shape=[2, 64], dtype=pto.f16, valid_shape=[2, 64])
+    pto.tile.interleave(s0, s1, d0, d1)
+    pto.tile.deinterleave(s0, h0, h1)
+    pto.tile.deinterleave(s0, d0, d1, src1=s1)
+
+    c0 = pto.alloc_tile(shape=[8, 64], dtype=pto.f32, valid_shape=[8, 64])
+    c1 = pto.alloc_tile(shape=[8, 64], dtype=pto.f32, valid_shape=[8, 64])
+    i0 = pto.alloc_tile(shape=[8, 8], dtype=pto.i32, valid_shape=[8, 1])
+    i1 = pto.alloc_tile(shape=[8, 8], dtype=pto.i32, valid_shape=[8, 1])
+    cdst = pto.alloc_tile(shape=[8, 64], dtype=pto.f32, valid_shape=[8, 64])
+    pto.tile.concatidx(c0, c1, i0, i1, cdst)
+
+
+@pto.jit(target="a5")
+def tile_native_partial_probe():
+    mask = pto.alloc_tile(shape=[2, 128], dtype=pto.i8, valid_shape=[2, 128])
+    src0 = pto.alloc_tile(shape=[2, 128], dtype=pto.bf16, valid_shape=[2, 128])
+    src1 = pto.alloc_tile(shape=[2, 128], dtype=pto.bf16, valid_shape=[2, 128])
+    dst = pto.alloc_tile(shape=[2, 128], dtype=pto.bf16, valid_shape=[2, 128])
+    tmp = pto.alloc_tile(shape=[1, 16], dtype=pto.i32, valid_shape=[1, 16])
+    pto.tile.partsel(mask, src0, src1, dst, tmp=tmp)
+
+    a0 = pto.alloc_tile(shape=[16, 32], dtype=pto.f32, valid_shape=[16, 32])
+    a1 = pto.alloc_tile(shape=[16, 32], dtype=pto.f32, valid_shape=[16, 32])
+    x0 = pto.alloc_tile(shape=[16, 32], dtype=pto.ui32, valid_shape=[16, 32])
+    x1 = pto.alloc_tile(shape=[16, 32], dtype=pto.ui32, valid_shape=[16, 32])
+    vdst = pto.alloc_tile(shape=[16, 32], dtype=pto.f32, valid_shape=[16, 32])
+    vidx = pto.alloc_tile(shape=[16, 32], dtype=pto.ui32, valid_shape=[16, 32])
+    pto.tile.partargmax(a0, a1, x0, x1, vdst, vidx)
+    pto.tile.partargmin(a0, a1, x0, x1, vdst, vidx)
+
+
+@pto.jit(target="a5")
+def tile_native_quant_probe():
+    src = pto.alloc_tile(shape=[32, 32], dtype=pto.f32, valid_shape=[32, 32])
+    fp = pto.alloc_tile(shape=[32, 1], dtype=pto.f32, valid_shape=[32, 1], blayout="ColMajor")
+    dst = pto.alloc_tile(shape=[32, 32], dtype=pto.i8, valid_shape=[32, 32])
+    pto.tile.quant(src, fp, dst, "INT8_SYM")
+
+    mx_src = pto.alloc_tile(shape=[16, 32], dtype=pto.f32, valid_shape=[16, 32])
+    mx_dst = pto.alloc_tile(shape=[16, 32], dtype=pto.ui8, valid_shape=[16, 32])
+    mx_exp = pto.alloc_tile(shape=[1, 32], dtype=pto.ui8, valid_shape=[1, 16])
+    mx_max = pto.alloc_tile(shape=[1, 32], dtype=pto.f32, valid_shape=[1, 16])
+    mx_scaling = pto.alloc_tile(shape=[1, 64], dtype=pto.f32, valid_shape=[1, 16])
+    pto.tile.quant_mx(mx_src, mx_dst, mx_exp, mx_max, mx_scaling, "MXFP8")
+
+
+@pto.jit(target="a5")
+def tile_native_sync_prefetch_probe(src_ptr: pto.ptr(pto.f16, "gm")):
+    ev = pto.alloc_tile(shape=[8, 16], dtype=pto.f32, valid_shape=[8, 16])
+    ev2 = pto.alloc_tile(shape=[8, 16], dtype=pto.f32, valid_shape=[8, 16])
+    pto.tile.sync(ev)
+    pto.tile.sync(ev, ev2)
+
+    view = pto.make_tensor_view(
+        src_ptr,
+        shape=[pto.const(16), pto.const(16)],
+        strides=[pto.const(16), pto.const(1)],
+    )
+    part = pto.partition_view(
+        view,
+        offsets=[pto.const(0), pto.const(0)],
+        sizes=[pto.const(16), pto.const(16)],
+    )
+    tile = pto.alloc_tile(shape=[16, 16], dtype=pto.f16, valid_shape=[16, 16])
+    pto.tile.prefetch(part, tile)
+
+
+@pto.jit(target="a5")
+def tile_native_gather_scatter_probe(
+    src_ptr: pto.ptr(pto.f32, "gm"),
+    dst_ptr: pto.ptr(pto.f32, "gm"),
+):
+    view = pto.make_tensor_view(
+        src_ptr,
+        shape=[pto.const(32), pto.const(32)],
+        strides=[pto.const(32), pto.const(1)],
+    )
+    part = pto.partition_view(
+        view,
+        offsets=[pto.const(0), pto.const(0)],
+        sizes=[pto.const(32), pto.const(32)],
+    )
+    idx = pto.alloc_tile(shape=[1, 32], dtype=pto.i32, valid_shape=[1, 32])
+    out = pto.alloc_tile(shape=[32, 32], dtype=pto.f32, valid_shape=[32, 32])
+    pto.tile.mgather(part, idx, out, coalesce="row")
+
+    dst_view = pto.make_tensor_view(
+        dst_ptr,
+        shape=[pto.const(32), pto.const(32)],
+        strides=[pto.const(32), pto.const(1)],
+    )
+    dst_part = pto.partition_view(
+        dst_view,
+        offsets=[pto.const(0), pto.const(0)],
+        sizes=[pto.const(32), pto.const(32)],
+    )
+    idx2 = pto.alloc_tile(shape=[32, 32], dtype=pto.i32, valid_shape=[32, 32])
+    pto.tile.mscatter(out, idx2, dst_part, coalesce="elem")
+
+
 SUBKERNEL_OBSERVATIONS = []
 INLINE_SUBKERNEL_SCOPE_OBSERVATIONS = []
 
@@ -3226,7 +3393,8 @@ def public_vector_surface_probe(inp_tile: pto.Tile, out_tile: pto.Tile, stats_ti
     sub_carry = pto.pnot(sub_carry, integer_mask)
     # Register-level probe: only assert that pto.vsqz emits the op. The
     # compacted result is intentionally discarded here — a real compress_store
-    # would consume it via pto.init_align + pto.vstur(POST_UPDATE) + pto.vstar
+    # would consume it via pto.vsqz + pto.init_align + pto.vstur(POST_UPDATE)
+    # + pto.vstar (vstur needs the vsqz producer for SPR SQZN)
     # (see docs/user_guide/08-compute-operations.md). This probe deliberately
     # does NOT chain a masked pto.vsts, because the original col_mask selects
     # source lanes, not compacted positions, and would scatter the survivors.
@@ -3874,7 +4042,9 @@ def vmi_wrapper_dispatch_probe():
     casted = pto.vmi.vcvt(shuffled, pto.f16)
     casted_r = pto.vmi.vcvt(shuffled, pto.f16, rounding="R", saturate="SAT")
     casted_a = pto.vmi.vcvt(shuffled, pto.f16, rounding="A", saturate="SAT")
-    casted_h = pto.vmi.vcvt(shuffled, pto.f16, rounding="H", saturate="SAT")
+    # f32 -> f16 has no A5 half-up form (R/A/Z only), so the H probe rides a
+    # pair that keeps H legal: f32 -> f8e4m3 allows R/A/H/Z.
+    casted_h = pto.vmi.vcvt(shuffled, pto.f8e4m3, rounding="H", saturate="SAT")
     casted_z = pto.vmi.vcvt(shuffled, pto.f16, rounding="Z", saturate="SAT")
     recast = pto.vmi.vinterpret_cast(
         lhs,
@@ -3980,7 +4150,7 @@ def vmi_masked_vcvt_probe():
     src_tile = pto.alloc_tile(shape=[1, 64], dtype=pto.f32)
     src_ptr = src_tile.as_ptr()
     offset = pto.const(0, dtype=pto.index)
-    active_lanes = pto.const(64, dtype=pto.index)
+    active_lanes = pto.const(32, dtype=pto.index)
 
     src = pto.vmi.vload(src_ptr, offset, size=64)
     mask = pto.vmi.create_mask(
@@ -4510,19 +4680,14 @@ def ui8_pad_surface_probe():
     pto.mte_gm_ub(gm_src, ub_dst, 0, 3, nburst=(1, 3, 32), pad=(pad_value, 0, 29))
 
 
-@pto.jit(target="a5", mode="explicit")
-def public_data_movement_surface_probe():
-    zero_u64 = pto.const(0, dtype=pto.ui64)
-    gm_src = pto.castptr(zero_u64, pto.ptr(pto.f16, "gm"))
-    gm_dst = pto.castptr(zero_u64, pto.ptr(pto.f16, "gm"))
-    ub_src = pto.castptr(zero_u64, pto.ptr(pto.f16, "ub"))
-    ub_dst = pto.castptr(zero_u64, pto.ptr(pto.f16, "ub"))
-    l1_dst = pto.castptr(zero_u64, pto.ptr(pto.f16, "mat"))
-    bias_dst = pto.castptr(zero_u64, pto.ptr(pto.f32, pto.MemorySpace.BIAS))
-    scaling_dst = pto.castptr(zero_u64, pto.ptr(pto.f32, pto.MemorySpace.SCALING))
-    ub_src_f32 = pto.castptr(zero_u64, pto.ptr(pto.f32, "ub"))
-    ub_dst_f32 = pto.castptr(zero_u64, pto.ptr(pto.f32, "ub"))
-
+@pto.func(returns=None)
+def _data_movement_grouped_dma_surface_probe(
+    gm_src: pto.ptr(pto.f16, "gm"),
+    gm_dst: pto.ptr(pto.f16, "gm"),
+    ub_src: pto.ptr(pto.f16, "ub"),
+    ub_dst: pto.ptr(pto.f16, "ub"),
+    l1_dst: pto.ptr(pto.f16, "mat"),
+):
     pto.mte_gm_ub(gm_src, ub_dst, 0, 256, nburst=(8, 256, 256), loops=[(4, 2048, 2048)])
     pto.mte_gm_ub(gm_src, ub_dst, 0, 200, nburst=(64, 200, 256), pad=(0.0, 0, 0))
     pto.mte_ub_gm(ub_src, gm_dst, 256, nburst=(64, 256, 1024))
@@ -4543,6 +4708,16 @@ def public_data_movement_surface_probe():
     pto.mte_ub_ub(ub_src, ub_dst, 8, nburst=(16, 0, 4))
     pto.mte_ub_l1(ub_src, l1_dst, 8, nburst=(16, 0, 4))
     pto.mte_gm_l1(gm_src, l1_dst, 256, nburst=(8, 256, 256), loops=[(2, 2048, 2048)])
+
+
+@pto.func(returns=None)
+def _data_movement_l1_setup_surface_probe(
+    gm_src: pto.ptr(pto.f16, "gm"),
+    l1_dst: pto.ptr(pto.f16, "mat"),
+    ub_dst: pto.ptr(pto.f16, "ub"),
+    bias_dst: pto.ptr(pto.f32, pto.MemorySpace.BIAS),
+    scaling_dst: pto.ptr(pto.f32, pto.MemorySpace.SCALING),
+):
     pto.raw_fill_l1(
         l1_dst,
         byte_offset=32,
@@ -4565,11 +4740,23 @@ def public_data_movement_surface_probe():
     pto.mte_l1_bt(l1_dst, bias_dst, 8, nburst=(1, 0, 0))
     pto.mte_l1_fb(l1_dst, scaling_dst, 8, nburst=(1, 0, 0))
 
+
+@pto.func(returns=None)
+def _data_movement_vector_memory_surface_probe(
+    ub_src: pto.ptr(pto.f16, "ub"),
+    ub_src_f32: pto.ptr(pto.f32, "ub"),
+    ub_dst: pto.ptr(pto.f16, "ub"),
+    ub_dst_f32: pto.ptr(pto.f32, "ub"),
+):
     load_align0 = pto.vldas(ub_src)
     vec0, load_align1 = pto.vldus(ub_src, load_align0)
     low0, high0 = pto.vldsx2(ub_src, pto.const(0), pto.DeinterleaveDist.DINTLV_B16)
+    # pto.vstur reads its store length from SPR SQZN; only pto.vsqz writes
+    # SQZN, and pto.init_align does not.  Emit the squeeze producer first.
+    mask16_full = pto.pset_b16(pto.MaskPattern.ALL)
+    squeezed = pto.vsqz(vec0, mask16_full)
     store_align0 = pto.init_align()
-    store_align1 = pto.vstur(store_align0, vec0, ub_dst, pto.PostUpdate.OFF)
+    store_align1 = pto.vstur(store_align0, squeezed, ub_dst, pto.PostUpdate.OFF)
     pto.vstar(store_align1, ub_dst)
 
     store_align2 = pto.init_align()
@@ -4579,7 +4766,6 @@ def public_data_movement_surface_probe():
     vec_f32 = pto.vlds(ub_src_f32, pto.const(0))
     offsets_i16 = pto.vbitcast(vec0, pto.i16)
     offsets_i32 = pto.vbitcast(vec_f32, pto.i32)
-    mask16_full = pto.pset_b16(pto.MaskPattern.ALL)
     mask32_full = pto.pset_b32(pto.MaskPattern.ALL)
     gather0 = pto.vgather2(ub_src_f32, offsets_i32, mask32_full)
     gather1 = pto.vgather2_bc(ub_src_f32, offsets_i32, mask32_full)
@@ -4598,6 +4784,24 @@ def public_data_movement_surface_probe():
     _ = gather1
     _ = gatherb
     _ = blocked
+
+
+@pto.jit(target="a5", mode="explicit")
+def public_data_movement_surface_probe():
+    zero_u64 = pto.const(0, dtype=pto.ui64)
+    gm_src = pto.castptr(zero_u64, pto.ptr(pto.f16, "gm"))
+    gm_dst = pto.castptr(zero_u64, pto.ptr(pto.f16, "gm"))
+    ub_src = pto.castptr(zero_u64, pto.ptr(pto.f16, "ub"))
+    ub_dst = pto.castptr(zero_u64, pto.ptr(pto.f16, "ub"))
+    l1_dst = pto.castptr(zero_u64, pto.ptr(pto.f16, "mat"))
+    bias_dst = pto.castptr(zero_u64, pto.ptr(pto.f32, pto.MemorySpace.BIAS))
+    scaling_dst = pto.castptr(zero_u64, pto.ptr(pto.f32, pto.MemorySpace.SCALING))
+    ub_src_f32 = pto.castptr(zero_u64, pto.ptr(pto.f32, "ub"))
+    ub_dst_f32 = pto.castptr(zero_u64, pto.ptr(pto.f32, "ub"))
+
+    _data_movement_grouped_dma_surface_probe(gm_src, gm_dst, ub_src, ub_dst, l1_dst)
+    _data_movement_l1_setup_surface_probe(gm_src, l1_dst, ub_dst, bias_dst, scaling_dst)
+    _data_movement_vector_memory_surface_probe(ub_src, ub_src_f32, ub_dst, ub_dst_f32)
 
 
 @pto.jit(target="a5", mode="explicit")
@@ -5391,7 +5595,7 @@ def _check_simt_fp8_pointer_types(simt_full_text):
             f"SIMT FP8 extension should preserve !pto.ptr<{fp8_vec}, gm>",
         )
         expect(
-            f"!pto.ptr<{fp8_vec}, gm>, {fp8_vec}" in simt_full_text,
+            f"!pto.ptr<{fp8_vec}, gm>, index, {fp8_vec}" in simt_full_text,
             f"SIMT FP8 extension stg should accept exact {fp8_vec} payload",
         )
 
@@ -5955,6 +6159,20 @@ def main() -> None:
     expect(not hasattr(pto, "store_tile"), "pto.store_tile should not remain on the public pto namespace")
     expect(hasattr(pto.tile, "matmul"), "pto.tile.matmul should be exported from the public tile namespace")
     expect(hasattr(pto.tile, "matmul_acc"), "pto.tile.matmul_acc should be exported from the public tile namespace")
+    expect(hasattr(pto.tile, "matmul_bias"), "pto.tile.matmul_bias should be exported from the public tile namespace")
+    for _tile_native_name in (
+        "addc", "subc", "addsc", "subsc", "axpy",
+        "pow", "pows",
+        "interleave", "deinterleave", "concatidx",
+        "partsel", "partargmax", "partargmin",
+        "mgather", "mscatter",
+        "quant", "quant_mx",
+        "sync", "prefetch",
+    ):
+        expect(
+            hasattr(pto.tile, _tile_native_name),
+            f"pto.tile.{_tile_native_name} should be exported from the public tile namespace",
+        )
     expect(hasattr(pto.tile, "matmul_mx"), "pto.tile.matmul_mx should be exported from the public tile namespace")
     expect(
         hasattr(pto.tile, "matmul_mx_acc"),
@@ -6141,16 +6359,16 @@ def main() -> None:
             "pto.mask_b32 should resolve to the public 32-bit mask type",
         )
         expect(
-            str(pto.vmi.vreg(128, pto.f32).resolve()) == "!pto.vmi.vreg<128xf32>",
-            "pto.vmi.vreg(...) should resolve to the public logical VMI vector type",
+            str(pto.vmi.vreg_type(128, pto.f32).resolve()) == "!pto.vmi.vreg<128xf32>",
+            "pto.vmi.vreg_type(...) should resolve to the public logical VMI vector type",
         )
         expect(
-            str(pto.vmi.mask(128).resolve()) == "!pto.vmi.mask<128xpred>",
-            "pto.vmi.mask(...) should resolve to the public logical VMI mask type",
+            str(pto.vmi.mask_type(128).resolve()) == "!pto.vmi.mask<128xpred>",
+            "pto.vmi.mask_type(...) should resolve to the public logical VMI mask type",
         )
         expect(
-            str(pto.vmi.vreg(128, pto.f8e4m3).resolve()) == "!pto.vmi.vreg<128xf8E4M3FN>",
-            "pto.vmi.vreg(...) should preserve low-precision authored element types",
+            str(pto.vmi.vreg_type(128, pto.f8e4m3).resolve()) == "!pto.vmi.vreg<128xf8E4M3FN>",
+            "pto.vmi.vreg_type(...) should preserve low-precision authored element types",
         )
 
         lp_tile_ty = pto_types.tile_buf_type([16, 16], pto.hif8, [16, 16])
@@ -6983,6 +7201,77 @@ def main() -> None:
     expect("pto.tinsert" in tile_window_matmul_text, "pto.tile.insert should lower to pto.tinsert")
     expect("pto.tmatmul ins(" in tile_window_matmul_text, "pto.tile.matmul should lower to pto.tmatmul")
     expect("pto.tmatmul.acc ins(" in tile_window_matmul_text, "pto.tile.matmul_acc should lower to pto.tmatmul.acc")
+
+    tile_matmul_bias_text = tile_matmul_bias_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_matmul_bias_text, "tile matmul_bias specialization")
+    expect("pto.tmatmul.bias ins(" in tile_matmul_bias_text, "pto.tile.matmul_bias should lower to pto.tmatmul.bias")
+    expect(
+        "!pto.tile_buf<left, 16x16xbf16" in tile_matmul_bias_text,
+        "pto.tile.matmul_bias should preserve bf16 LEFT operand typing",
+    )
+    expect(
+        "!pto.tile_buf<acc, 16x16xf32" in tile_matmul_bias_text,
+        "pto.tile.matmul_bias should preserve f32 ACC destination typing",
+    )
+
+    tile_native_ternary_text = tile_native_ternary_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_native_ternary_text, "tile native ternary specialization")
+    expect("pto.taddc ins(" in tile_native_ternary_text, "pto.tile.addc should lower to pto.taddc")
+    expect("pto.tsubc ins(" in tile_native_ternary_text, "pto.tile.subc should lower to pto.tsubc")
+    expect("pto.taddsc ins(" in tile_native_ternary_text, "pto.tile.addsc should lower to pto.taddsc")
+    expect("pto.tsubsc ins(" in tile_native_ternary_text, "pto.tile.subsc should lower to pto.tsubsc")
+    expect("pto.taxpy ins(" in tile_native_ternary_text, "pto.tile.axpy should lower to pto.taxpy")
+
+    tile_native_pow_text = tile_native_pow_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_native_pow_text, "tile native pow specialization")
+    expect("pto.tpow ins(" in tile_native_pow_text, "pto.tile.pow should lower to pto.tpow")
+    expect("pto.tpows ins(" in tile_native_pow_text, "pto.tile.pows should lower to pto.tpows")
+    expect(
+        "pow_precision high_precision" in tile_native_pow_text,
+        "pto.tile.pows should forward the high_precision mode attribute",
+    )
+
+    tile_native_rearrange_text = tile_native_rearrange_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_native_rearrange_text, "tile native rearrange specialization")
+    expect("pto.tinterleave ins(" in tile_native_rearrange_text, "pto.tile.interleave should lower to pto.tinterleave")
+    expect(
+        "pto.tdeinterleave ins(" in tile_native_rearrange_text,
+        "pto.tile.deinterleave should lower to pto.tdeinterleave",
+    )
+    expect("pto.tconcatidx ins(" in tile_native_rearrange_text, "pto.tile.concatidx should lower to pto.tconcatidx")
+
+    tile_native_partial_text = tile_native_partial_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_native_partial_text, "tile native partial specialization")
+    expect("pto.tpartsel ins(" in tile_native_partial_text, "pto.tile.partsel should lower to pto.tpartsel")
+    expect("pto.tpartargmax ins(" in tile_native_partial_text, "pto.tile.partargmax should lower to pto.tpartargmax")
+    expect("pto.tpartargmin ins(" in tile_native_partial_text, "pto.tile.partargmin should lower to pto.tpartargmin")
+
+    tile_native_quant_text = tile_native_quant_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_native_quant_text, "tile native quant specialization")
+    expect("pto.tquant ins(" in tile_native_quant_text, "pto.tile.quant should lower to pto.tquant")
+    expect(
+        "quant_type INT8_SYM" in tile_native_quant_text,
+        "pto.tile.quant should forward the INT8_SYM quantization mode",
+    )
+    expect("pto.tquant.mx ins(" in tile_native_quant_text, "pto.tile.quant_mx should lower to pto.tquant.mx")
+
+    tile_native_sync_prefetch_text = tile_native_sync_prefetch_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_native_sync_prefetch_text, "tile native sync/prefetch specialization")
+    expect("pto.tsync ins(" in tile_native_sync_prefetch_text, "pto.tile.sync should lower to pto.tsync")
+    expect("pto.tprefetch ins(" in tile_native_sync_prefetch_text, "pto.tile.prefetch should lower to pto.tprefetch")
+
+    tile_native_gather_scatter_text = tile_native_gather_scatter_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(tile_native_gather_scatter_text, "tile native gather/scatter specialization")
+    expect("pto.mgather ins(" in tile_native_gather_scatter_text, "pto.tile.mgather should lower to pto.mgather")
+    expect(
+        "coalesce row" in tile_native_gather_scatter_text,
+        "pto.tile.mgather should forward the row coalesce mode",
+    )
+    expect("pto.mscatter ins(" in tile_native_gather_scatter_text, "pto.tile.mscatter should lower to pto.mscatter")
+    expect(
+        "coalesce elem" in tile_native_gather_scatter_text,
+        "pto.tile.mscatter should forward the elem coalesce mode",
+    )
     expect("!pto.tile_buf<left, 16x16xf16" in tile_window_matmul_text, "pto.tile.matmul lhs should preserve LEFT scratch tile typing")
     expect("!pto.tile_buf<right, 16x16xf16" in tile_window_matmul_text, "pto.tile.matmul rhs should preserve RIGHT scratch tile typing")
     expect("!pto.tile_buf<acc, 16x16xf32" in tile_window_matmul_text, "pto.tile.matmul/matmul_acc should preserve ACC destination typing")
@@ -8547,12 +8836,16 @@ def main() -> None:
         "addptr(...) should lower one PTO addptr op per authored pointer-advance call",
     )
     expect(
-        "pto.index_cast" in addptr_surface_text,
-        "addptr(ptr, i32-value) should coerce integer runtime scalars to index",
+        "pto.index_cast" not in addptr_surface_text,
+        "addptr(ptr, i32-value) should keep integer runtime scalars in their own width",
     )
     expect(
         "pto.constant 2 : index" in addptr_surface_text,
         "addptr(ptr, 2) should accept a Python int offset and lower it as an index element offset",
+    )
+    expect(
+        re.search(r"pto\.addptr %\d+, %\d+ : <i32, ub>, i32 -> <i32, ub>", addptr_surface_text) is not None,
+        "addptr(ptr, pto.i32(...)) should declare the i32 element offset in its own width",
     )
     expect(
         re.search(r"pto\.addptr %\d+, %\d+", addptr_surface_text) is not None,
@@ -8624,8 +8917,12 @@ def main() -> None:
     shared_index_coercion_text = shared_index_coercion_probe.compile().mlir_text()
     expect_parse_roundtrip_and_verify(shared_index_coercion_text, "shared index coercion specialization")
     expect(
-        shared_index_coercion_text.count("pto.index_cast") >= 2,
-        "shared index coercion should cast i32 values through addptr and event id paths",
+        re.search(r"pto\.addptr %\d+, %\d+ : <i32, ub>, i32 -> <i32, ub>", shared_index_coercion_text) is not None,
+        "shared index coercion should keep an i32 pointer offset in its own width through addptr",
+    )
+    expect(
+        re.search(r"pto\.index_cast %\d+ signed : i32 -> index", shared_index_coercion_text) is not None,
+        "shared index coercion should still adapt an i32 event id to index",
     )
     expect("scf.for" in shared_index_coercion_text, "shared index coercion should lower i32 loop bounds to scf.for")
     expect("pto.addptr" in shared_index_coercion_text, "shared index coercion should lower i32 pointer offsets")
@@ -8863,14 +9160,30 @@ def main() -> None:
         "Rebuild PTO Python bindings" in str(missing_vmi_binding),
         "missing generated VMI bindings should diagnose rebuild guidance",
     )
-    masked_vcvt_error = expect_raises(
-        NotImplementedError,
-        vmi_masked_vcvt_probe.compile,
-        "pto.vmi.vcvt",
+    vmi_masked_vcvt_text = vmi_masked_vcvt_probe.compile().mlir_text()
+    expect_parse_roundtrip_and_verify(
+        vmi_masked_vcvt_text, "public VMI masked vcvt"
     )
     expect(
-        "masked form" in str(masked_vcvt_error),
-        "unsupported VMI backend/binding forms should diagnose the unavailable feature",
+        re.search(
+            r"(?P<lanes>%[A-Za-z0-9_]+) = pto\.constant 32 : index[\s\S]*?"
+            r"pto\.vmi\.create_mask (?P=lanes) :",
+            vmi_masked_vcvt_text,
+        )
+        is not None,
+        "masked vcvt probe should build a partial (32 of 64 active lanes) VMI mask",
+    )
+    expect(
+        re.search(
+            r"(?P<mask>%[A-Za-z0-9_]+) = pto\.vmi\.create_mask [\s\S]*?"
+            r"pto\.vmi\.vcvt %[A-Za-z0-9_]+, (?P=mask) \{saturate = \"SAT\"\} : "
+            r"!pto\.vmi\.vreg<64xf32>, !pto\.vmi\.mask<64xpred> -> "
+            r"!pto\.vmi\.vreg<64xf16>",
+            vmi_masked_vcvt_text,
+        )
+        is not None,
+        "masked vcvt should pass the created VMI mask as the operation's second "
+        "operand with a source-following mask type",
     )
     invalid_rounding_vcvt_error = expect_raises(
         ValueError,

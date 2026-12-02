@@ -24,6 +24,7 @@
 #define DEBUG_TYPE "pto-emitc"
 #endif
 
+#include "PTO/Support/CodeConstants.h"
 #include "PTO/IR/PTO.h"
 #include "PTO/IR/PTOLayoutUtils.h"
 #include "PTO/IR/PTOSyncUtils.h"
@@ -61,6 +62,9 @@
 
 namespace mlir {
 namespace pto {
+
+void prepareTileMatmulTf32Regions(ModuleOp module);
+
 
 using namespace mlir;
 using namespace mlir::pto;
@@ -150,13 +154,13 @@ inline std::string escapeCStringLiteral(StringRef text) {
       quoted += "\\n";
     } else if (character == '\t') {
       quoted += "\\t";
-    } else if (character < 32 || character == 127) {
-      quoted += '\\';
-      quoted += static_cast<char>('0' + ((character >> 6) & 7));
-      quoted += static_cast<char>('0' + ((character >> 3) & 7));
-      quoted += static_cast<char>('0' + (character & 7));
+    } else if (character < mlir::pto::kValue32 || character == mlir::pto::kValue127) {
+        quoted += '\\';
+        quoted += static_cast<char>(static_cast<int>('0') + ((character >> mlir::pto::kValue6) & mlir::pto::kValue7));
+        quoted += static_cast<char>(static_cast<int>('0') + ((character >> mlir::pto::kValue3) & mlir::pto::kValue7));
+        quoted += static_cast<char>(static_cast<int>('0') + (character & mlir::pto::kValue7));
     } else {
-      quoted += character;
+        quoted += character;
     }
   }
   quoted += "\"";
@@ -258,7 +262,10 @@ InterCoreSyncCallDesc buildInterCoreSyncWaitCall( ConversionPatternRewriter &rew
 InterCoreSyncCallDesc buildInterCoreSyncWaitCallDyn( ConversionPatternRewriter &rewriter, Location loc, PTOArch targetArch, pto::PipeAttr pipeAttr, Value eventIdVal) ;
 std::optional<std::string> buildLastUseMarkerCallee(Operation *op, StringRef callee, ArrayRef<unsigned> tileSlotOrder = {}) ;
 SmallVector<int64_t> buildRowMajorStrides(ArrayRef<int64_t> shape) ;
-FailureOr<Value> buildRuntimeGlobalTensor( ConversionPatternRewriter &rewriter, Location loc, Value ptr, Type elemTy, ArrayRef<int64_t> staticShape, ValueRange runtimeShape, ValueRange runtimeStrides, StringRef layoutEnum = "pto::Layout::ND") ;
+FailureOr<Value> buildRuntimeGlobalTensor(
+    ConversionPatternRewriter &rewriter, Location loc, Value ptr, Type elemTy,
+    ArrayRef<int64_t> staticShape, ValueRange runtimeShape, ValueRange runtimeStrides,
+    StringRef layoutEnum = "pto::Layout::ND", bool hasPackedMxBackingStrides = false);
 FailureOr<Value> buildSyncAllGlobalTensorFromPointer( ConversionPatternRewriter &rewriter, Location loc, Value ptr, Type elemTy) ;
 std::string buildTPipeToken(int32_t flagBase, llvm::StringRef dirTok, int32_t slotSize, int32_t slotNum, int32_t localSlotNum, bool nosplit) ;
 FailureOr<std::string> buildTPipeTokenFromInitOp(Operation *op, PTOArch targetArch) ;
@@ -272,6 +279,25 @@ Value createFFTSMsg(ConversionPatternRewriter &rewriter, Location loc, Value eve
 void createOpaqueCall(ConversionPatternRewriter &rewriter, Location loc,
                       TypeRange resultTypes, StringRef callee, ArrayAttr args,
                       ArrayAttr templateArgs, ValueRange operands);
+inline void createArgReductionOpaqueCall(
+    ConversionPatternRewriter& rewriter, Operation* op, StringRef callee, Value dstVal, Value dstIdx, Value src,
+    Value tmp)
+{
+    constexpr unsigned kArgReductionMaxOperands = 4;
+    SmallVector<Value, kArgReductionMaxOperands> operands;
+    if (dstVal) {
+        operands.push_back(dstVal);
+    }
+    operands.push_back(dstIdx);
+    operands.push_back(src);
+    if (tmp) {
+        operands.push_back(tmp);
+    }
+    rewriter.create<emitc::CallOpaqueOp>(
+        op->getLoc(), TypeRange{}, callee,
+        /*args=*/ArrayAttr{}, /*templateArgs=*/ArrayAttr{},
+        /*operands=*/operands);
+}
 void createLastUseAwareOpaqueCall(
     ConversionPatternRewriter &rewriter, Operation *op, TypeRange resultTypes,
     StringRef callee, ValueRange operands, ArrayAttr args = ArrayAttr{},
@@ -330,6 +356,11 @@ FailureOr<std::string> getPipeDataTypeToken(Value value) ;
 Type getPointerLikeElementType(Type type) ;
 Value getRuntimeGlobalTensorMetadata( ConversionPatternRewriter &rewriter, Location loc, Value tensor, Value logicalDim, int64_t rank, bool isStride) ;
 emitc::OpaqueType getRuntimeGlobalTensorOpaqueType( MLIRContext *ctx, Type elemTy, ArrayRef<int64_t> shape, StringRef layoutEnum) ;
+std::string getRuntimeMxStrideType(Type elemTy, StringRef layoutEnum) ;
+// Fractal MX storage covers complete 16-element blocks; logical views may
+// have a partial last block. The caller supplies an allocation covering it.
+void alignRuntimeMxFractalShape(
+    ConversionPatternRewriter& rewriter, Location loc, StringRef layoutEnum, SmallVectorImpl<Value>& shape);
 emitc::OpaqueType getSignedIntOpaqueType(MLIRContext *ctx, unsigned bitWidth) ;
 Value getSourceEmitCVariable(Value value) ;
 std::optional<SpecialGlobalTensorTypeSpec> getSpecialGlobalTensorTypeSpecForLayout(std::optional<mlir::pto::Layout> layout, ArrayRef<int64_t> shape, Type elemTy) ;
@@ -390,7 +421,10 @@ std::string reduceOpTok(pto::ReduceOp op) ;
 LogicalResult rematerializeFixpipeQuantBindings(ModuleOp mop) ;
 std::string renderStructDef(pto::StructType st) ;
 std::string renderStructFieldDecl(Type fieldTy, const std::string &name) ;
-int64_t renderTileTemplateDim(int64_t rawDim, Type elemTy, pto::BLayout blayout, int dimIdx) ;
+int64_t renderTileTemplateDim(int64_t rawDim, Type elemTy,
+                              pto::BLayout blayout, int dimIdx,
+                              bool scalePackedFp4Dim = false);
+bool shouldScalePackedFp4TileDimensions(Attribute memorySpace);
 void replaceOrEraseWithOpaqueCallAndReturnDst(Operation *op, Value dst, StringRef callee, ArrayRef<Value> args, ArrayAttr templateArgs, ConversionPatternRewriter &rewriter) ;
 FailureOr<TileBufType> resolveFixpipeConsumerTileType(Value pipeHandle) ;
 std::string resolveGlobalTensorLayout(Operation *anchor, Value basePtr, ArrayRef<int64_t> shape, ArrayRef<int64_t> strides, Type elemTy) ;

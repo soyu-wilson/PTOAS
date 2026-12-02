@@ -15,6 +15,12 @@
 
 namespace mlir::pto::detail {
 
+static bool isInsideSimtScope(Operation *op) {
+  auto funcOp = op->getParentOfType<func::FuncOp>();
+  return (funcOp && funcOp->hasAttr(pto::kPTOSimtEntryAttrName)) ||
+         op->getParentOfType<pto::SectionSimtOp>();
+}
+
 /// Resolve the concrete pipe of a buffer sync pattern to its immediate value.
 template <typename BufSyncOp>
 static FailureOr<uint64_t> resolveBufSyncPipeImmediate(BufSyncOp op,
@@ -414,6 +420,37 @@ public:
     StringRef calleeName = buildUnaryConfigCallee<ConfigOp>(op.getContext());
     auto funcType = rewriter.getFunctionType(TypeRange{adaptor.getValue().getType()}, TypeRange{});
     rewriter.create<func::CallOp>(op.getLoc(), calleeName, TypeRange{}, ValueRange{adaptor.getValue()});
+    state.plannedDecls.push_back(PlannedDecl{calleeName.str(), funcType});
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+private:
+  LoweringState &state;
+};
+
+template <typename ConfigOp> class LowerL3dConfigOpPattern final : public OpConversionPattern<ConfigOp> {
+public:
+  explicit LowerL3dConfigOpPattern(const TypeConverter &typeConverter, MLIRContext *context, LoweringState &state)
+      : OpConversionPattern<ConfigOp>(typeConverter, context), state(state) {}
+
+  LogicalResult matchAndRewrite(ConfigOp op, typename ConfigOp::Adaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    Value config = adaptor.getConfig();
+    // L0B / B-mode variants are not implemented for the 3D load
+    // family; the callee builders keep the modeB switch for
+    // symmetry with the 2D path.
+    constexpr bool modeB = false;
+    StringRef calleeName;
+    if constexpr (std::is_same_v<ConfigOp, pto::SetL3dFmatrixOp>) {
+      calleeName = buildSetFmatrixCallee(op.getContext(), modeB);
+    } else if constexpr (std::is_same_v<ConfigOp, pto::SetPaddingOp>) {
+      calleeName = buildSetPaddingCallee(op.getContext(), modeB);
+    } else {
+      calleeName = buildSetL3dRptCallee(op.getContext(), modeB);
+    }
+    auto funcType = rewriter.getFunctionType(TypeRange{rewriter.getI64Type()}, TypeRange{});
+    rewriter.create<func::CallOp>(op.getLoc(), calleeName, TypeRange{}, config);
     state.plannedDecls.push_back(PlannedDecl{calleeName.str(), funcType});
     rewriter.eraseOp(op);
     return success();
@@ -1015,7 +1052,17 @@ public:
   LogicalResult matchAndRewrite(pto::BarrierOp op, OpAdaptor adaptor,
                                 ConversionPatternRewriter &rewriter) const override {
     (void)adaptor;
-    if (isTargetArchA5(op.getOperation()) && op.getPipe().getPipe() == PIPE::PIPE_V) {
+    const bool isSimtScope = isInsideSimtScope(op.getOperation());
+    if (isSimtScope && op.getPipe().getPipe() != PIPE::PIPE_ALL) {
+      op.emitError("only PIPE_ALL barriers are supported inside SIMT entry "
+                   "functions or pto.section.simt; use 'pto.syncthreads' for "
+                   "workitem synchronization or move the pipeline barrier "
+                   "outside the SIMT scope");
+      return failure();
+    }
+
+    if (!isSimtScope && isTargetArchA5(op.getOperation()) &&
+        op.getPipe().getPipe() == PIPE::PIPE_V) {
       op.emitError("internal error: A5 PIPE_V barrier should be erased before "
                    "VPTO LLVM lowering");
       return failure();
@@ -1024,6 +1071,19 @@ public:
     auto pipe = parsePipeImmediate(stringifyPIPE(op.getPipe().getPipe()));
     if (!pipe) {
       return rewriter.notifyMatchFailure(op, "unsupported barrier pipe");
+    }
+
+    // Bisheng cannot lower the scalar pipeline-barrier intrinsic inside a SIMT
+    // VF function. The SIMT-scope barrier form is the workitem synchronization
+    // intrinsic, which is supported in VF bodies. Other pipe barriers have no
+    // SIMT-scope equivalent and are rejected above.
+    if (isSimtScope) {
+      constexpr StringLiteral calleeName = "llvm.hivm.sync.workitems";
+      auto funcType = rewriter.getFunctionType(TypeRange{}, TypeRange{});
+      rewriter.create<func::CallOp>(op.getLoc(), calleeName, TypeRange{}, ValueRange{});
+      state.plannedDecls.push_back(PlannedDecl{calleeName.str(), funcType});
+      rewriter.eraseOp(op);
+      return success();
     }
 
     StringRef calleeName = buildSyncCallee<pto::BarrierOp>(op.getContext());
@@ -1219,6 +1279,47 @@ private:
   LoweringState &state;
 };
 
+// Grid-dim queries under the VPTO SIMT launch model. The grid is
+// one-dimensional over blocks: grid_dim_x is the block count and
+// grid_dim_y/grid_dim_z are degenerate, which is also how the CCE frontend
+// maps its gridDim builtins (get_block_num(), 1, 1). The dedicated
+// llvm.hivm.get.GRID.DIM.* intrinsics read launch-model state that VF SIMT
+// execution provides no source for (the CA model has no GRID_DIM SPR, so the
+// reads return uninitialized data), so grid_dim_x routes through the
+// block-count query the launch actually backs and Y/Z become constants.
+template <typename GridDimOp> class LowerGridDimQueryOpPattern final : public OpConversionPattern<GridDimOp> {
+public:
+  explicit LowerGridDimQueryOpPattern(const TypeConverter &typeConverter, MLIRContext *context, LoweringState &state)
+      : OpConversionPattern<GridDimOp>(typeConverter, context), state(state) {}
+
+  LogicalResult matchAndRewrite(GridDimOp op, typename GridDimOp::Adaptor adaptor,
+                                ConversionPatternRewriter &rewriter) const override {
+    (void)adaptor;
+    Type resultType = this->getTypeConverter()->convertType(op.getResult().getType());
+    if (!resultType) {
+      return rewriter.notifyMatchFailure(op, "failed to convert grid-dim query result type");
+    }
+    if (!resultType.isInteger(kBits32)) {
+      return rewriter.notifyMatchFailure(op, "grid-dim query expects an i32 result");
+    }
+
+    if constexpr (std::is_same_v<GridDimOp, pto::GetGridDimXOp>) {
+      StringRef calleeName = buildSimtBlockQueryCallee<pto::GetBlockNumOp>(op.getContext());
+      auto funcType = rewriter.getFunctionType(TypeRange{}, TypeRange{resultType});
+      auto call = rewriter.create<func::CallOp>(op.getLoc(), calleeName, TypeRange{resultType}, ValueRange{});
+      state.plannedDecls.push_back(PlannedDecl{calleeName.str(), funcType});
+      rewriter.replaceOp(op, call.getResults());
+      return success();
+    } else {
+      rewriter.replaceOpWithNewOp<arith::ConstantOp>(op, resultType, rewriter.getI32IntegerAttr(1));
+      return success();
+    }
+  }
+
+private:
+  LoweringState &state;
+};
+
 template <typename QueryOp> class LowerBlockRuntimeQueryOpPattern final : public OpConversionPattern<QueryOp> {
 public:
   explicit LowerBlockRuntimeQueryOpPattern(const TypeConverter &typeConverter, MLIRContext *context, LoweringState &state)
@@ -1328,25 +1429,30 @@ public:
 
     IntegerAttr widthAttr = op.getWidthAttr();
     Value controlValue;
-    unsigned controlMask = 0;
+    // Rm[12:8] (`bound`, the ISA's max_ofst) bounds the source window inside
+    // each group. The canonical value keeps the whole group usable: the last
+    // lane (31, which the ISA reduces modulo the group size) for down/bfly/idx
+    // and the group base for up, whose predicate compares the source against
+    // max_lane from below. An explicit bound narrows that window.
+    unsigned bound = 0x1f;
     if constexpr (std::is_same_v<ShuffleOp, pto::ShuffleIdxOp>) {
       controlValue = adaptor.getIndex();
-      controlMask = 0x1f;
     } else if constexpr (std::is_same_v<ShuffleOp, pto::ShuffleUpOp>) {
       controlValue = adaptor.getOffset();
-      controlMask = 0;
+      bound = 0;
     } else if constexpr (std::is_same_v<ShuffleOp, pto::ShuffleDownOp>) {
       controlValue = adaptor.getOffset();
-      controlMask = 0x1f;
     } else if constexpr (std::is_same_v<ShuffleOp, pto::ShuffleBflyOp>) {
       controlValue = adaptor.getMask();
-      controlMask = 0x1f;
     }
     if (!controlValue) {
       return rewriter.notifyMatchFailure(op, "missing shuffle control operand");
     }
+    if (IntegerAttr explicitBound = op.getBoundAttr()) {
+      bound = static_cast<unsigned>(explicitBound.getInt());
+    }
 
-    Value control = buildShuffleControlValue(rewriter, op.getLoc(), controlValue, widthAttr.getInt(), controlMask);
+    Value control = buildShuffleControlValue(rewriter, op.getLoc(), controlValue, widthAttr.getInt(), bound);
 
     Type i32Type = rewriter.getI32Type();
     auto funcType = rewriter.getFunctionType(TypeRange{resultType, i32Type}, TypeRange{resultType});
@@ -1844,8 +1950,8 @@ static void populateVPTOSIMTAndScalarPatterns(const VPTOTypeConverter &typeConve
       LowerRuntimeQueryOpPattern<pto::GetCtrlOp>, LowerGetVms4SrOpPattern, LowerRuntimeQueryOpPattern<pto::GetTidXOp>,
       LowerRuntimeQueryOpPattern<pto::GetTidYOp>, LowerRuntimeQueryOpPattern<pto::GetTidZOp>,
       LowerRuntimeQueryOpPattern<pto::GetBlockDimXOp>, LowerRuntimeQueryOpPattern<pto::GetBlockDimYOp>,
-      LowerRuntimeQueryOpPattern<pto::GetBlockDimZOp>, LowerRuntimeQueryOpPattern<pto::GetGridDimXOp>,
-      LowerRuntimeQueryOpPattern<pto::GetGridDimYOp>, LowerRuntimeQueryOpPattern<pto::GetGridDimZOp>,
+      LowerRuntimeQueryOpPattern<pto::GetBlockDimZOp>, LowerGridDimQueryOpPattern<pto::GetGridDimXOp>,
+      LowerGridDimQueryOpPattern<pto::GetGridDimYOp>, LowerGridDimQueryOpPattern<pto::GetGridDimZOp>,
       LowerRuntimeQueryOpPattern<pto::GetBlockIdxXOp>, LowerRuntimeQueryOpPattern<pto::GetBlockIdxYOp>,
       LowerRuntimeQueryOpPattern<pto::GetBlockIdxZOp>, LowerRuntimeQueryOpPattern<pto::GetVecCoreIdOp>,
       LowerRuntimeQueryOpPattern<pto::GetLaneIdOp>, LowerRuntimeQueryOpPattern<pto::GetClock32Op>,
@@ -1892,7 +1998,9 @@ static void populateVPTOConfigAndSyncPatterns(const VPTOTypeConverter &typeConve
            LowerUnaryI64ConfigOpPattern<pto::SetLoop1StrideOutToL1Op>,
            LowerUnaryI64ConfigOpPattern<pto::SetLoopSizeOutToL1Op>, LowerUnaryI64ConfigOpPattern<pto::SetMte2NzParaOp>,
            LowerUnaryI64ConfigOpPattern<pto::SetPadValOutToL1Op>, LowerUnaryI64ConfigOpPattern<pto::SetFpcOp>,
-           LowerUnaryI64ConfigOpPattern<pto::SetStoreAtomicCfgOp>, LowerNullaryConfigOpPattern<pto::SetAtomicS32Op>,
+           LowerUnaryI64ConfigOpPattern<pto::SetStoreAtomicCfgOp>, LowerL3dConfigOpPattern<pto::SetL3dFmatrixOp>,
+           LowerL3dConfigOpPattern<pto::SetPaddingOp>, LowerL3dConfigOpPattern<pto::SetL3dRptOp>,
+           LowerNullaryConfigOpPattern<pto::SetAtomicS32Op>,
            LowerNullaryConfigOpPattern<pto::SetAtomicS8Op>, LowerPipeEventSyncOpPattern<pto::SetFlagOp>,
            LowerPipeEventSyncOpPattern<pto::WaitFlagOp>, LowerPipeEventDynSyncOpPattern<pto::SetFlagDynOp>,
            LowerPipeEventDynSyncOpPattern<pto::WaitFlagDynOp>, LowerBarrierOpPattern, LowerMemBarOpPattern,

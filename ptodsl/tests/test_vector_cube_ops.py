@@ -857,7 +857,7 @@ class VectorCubeSurfaceTest(unittest.TestCase):
         with patch_ops("unwrap_surface_value", side_effect=_identity), \
              patch_ops("wrap_surface_value", side_effect=_identity), \
              patch_ops("_infer_vreg_type_from_address_source", return_value="vec_ty"), \
-             patch_ops("_coerce_index", return_value="idx"), \
+             patch_ops("_coerce_element_offset", return_value="idx"), \
              patch_ops("_normalize_post_update_mode", return_value="NO_POST_UPDATE"), \
              patch_ops("_normalize_dist_token", side_effect=lambda dist, *, allowed, context: dist) as normalize_dist, \
              patch.object(_ops._pto, "VldsOp", return_value=SimpleNamespace(result=vec)) as vlds_op:
@@ -921,6 +921,7 @@ class VectorCubeSurfaceTest(unittest.TestCase):
             ("tgemv", "TGemvOp", (lhs, rhs, dst), (None, lhs, rhs, dst)),
             ("tgemv_acc", "TGemvAccOp", (acc_in, lhs, rhs, dst), (None, acc_in, lhs, rhs, dst)),
             ("tgemv_bias", "TGemvBiasOp", (lhs, rhs, bias, dst), (None, lhs, rhs, bias, dst)),
+            ("tmatmul_bias", "TMatmulBiasOp", (lhs, rhs, bias, dst), (None, lhs, rhs, bias, dst)),
             ("tmatmul_mx", "TMatmulMxOp", (lhs, lhs_scale, rhs, rhs_scale, dst), (None, lhs, lhs_scale, rhs, rhs_scale, dst)),
             ("tmatmul_mx_acc", "TMatmulMxAccOp", (acc_in, lhs, lhs_scale, rhs, rhs_scale, dst), (None, acc_in, lhs, lhs_scale, rhs, rhs_scale, dst)),
             ("tmatmul_mx_bias", "TMatmulMxBiasOp", (lhs, lhs_scale, rhs, rhs_scale, bias, dst), (None, lhs, lhs_scale, rhs, rhs_scale, bias, dst)),
@@ -1329,25 +1330,25 @@ class VectorCubeSurfaceTest(unittest.TestCase):
         self.assertEqual(mode, "#pto<quant_pre_mode no_convert>")
 
     def test_tile_selection_surface_exposes_optional_tmp(self):
-        for func, expected in [
+        for operation, expected in [
             (_ops.tsel, ["mask", "src0", "src1", "dst", "tmp"]),
             (_ops.tsels, ["mask", "src", "scalar", "dst", "tmp"]),
             (pto.tile.sel, ["mask", "src0", "src1", "dst", "tmp"]),
             (pto.tile.sels, ["mask", "src", "scalar", "dst", "tmp"]),
         ]:
-            with self.subTest(func=func):
-                signature = inspect.signature(func)
+            with self.subTest(operation=operation):
+                signature = inspect.signature(operation)
                 self.assertEqual(list(signature.parameters.keys()), expected)
                 self.assertEqual(signature.parameters["tmp"].kind, inspect.Parameter.KEYWORD_ONLY)
                 self.assertIsNone(signature.parameters["tmp"].default)
 
     def test_tile_remainder_surface_exposes_optional_tmp(self):
-        for func, expected in [
+        for operation, expected in [
             (pto.tile.rem, ["src0", "src1", "dst", "tmp", "precision"]),
             (pto.tile.rems, ["src", "scalar", "dst", "tmp"]),
         ]:
-            with self.subTest(func=func):
-                signature = inspect.signature(func)
+            with self.subTest(operation=operation):
+                signature = inspect.signature(operation)
                 self.assertEqual(list(signature.parameters), expected)
                 self.assertEqual(signature.parameters["tmp"].kind, inspect.Parameter.KEYWORD_ONLY)
                 self.assertIsNone(signature.parameters["tmp"].default)
@@ -1385,30 +1386,30 @@ class VectorCubeSurfaceTest(unittest.TestCase):
             pto.tile.rowexpanddiv: "div_precision",
             pto.tile.colexpanddiv: "div_precision",
         }
-        for func, legacy_keyword in legacy_keywords.items():
-            with self.subTest(func=func):
-                self.assertIn("precision", inspect.signature(func).parameters)
-                self.assertIn(legacy_keyword, inspect.signature(func).parameters)
+        for operation, legacy_keyword in legacy_keywords.items():
+            with self.subTest(operation=operation):
+                self.assertIn("precision", inspect.signature(operation).parameters)
+                self.assertIn(legacy_keyword, inspect.signature(operation).parameters)
                 self.assertIs(
-                    inspect.signature(func).parameters[legacy_keyword].default,
+                    inspect.signature(operation).parameters[legacy_keyword].default,
                     _ops._UNSET,
                 )
 
     def test_legacy_precision_keyword_warns_and_forwards(self):
         src0, src1, dst = object(), object(), object()
         with patch_ops("unwrap_surface_value", side_effect=_identity), \
-             patch_ops("_normalize_enum_attr", return_value="high_precision") as normalize, \
+             patch_ops("_normalize_enum_attr", return_value="precision_0ulp_ftz_false") as normalize, \
              patch.object(_ops._pto, "tdiv") as tdiv_op:
             with self.assertWarns(PTODSLDeprecationWarning):
-                pto.tile.div(src0, src1, dst, div_precision="high_precision")
+                pto.tile.div(src0, src1, dst, div_precision="precision_0ulp_ftz_false")
 
         normalize.assert_called_once_with(
-            "high_precision",
+            "precision_0ulp_ftz_false",
             enum_cls=_ops._pto.DivPrecision,
             attr_cls=_ops._pto.DivPrecisionAttr,
             context="tdiv precision",
         )
-        tdiv_op.assert_called_once_with(src0, src1, dst, precision_type="high_precision")
+        tdiv_op.assert_called_once_with(src0, src1, dst, precision_type="precision_0ulp_ftz_false")
 
     def test_legacy_precision_keyword_cannot_be_combined_with_precision(self):
         with self.assertRaisesRegex(TypeError, "either precision or div_precision"):
@@ -1469,8 +1470,8 @@ class VectorCubeSurfaceTest(unittest.TestCase):
 
         src0, src1, dst = object(), object(), object()
         with patch_ops("tfmod") as tfmod_op:
-            pto.tile.fmod(src0, src1, dst, precision="high_precision")
-        tfmod_op.assert_called_once_with(src0, src1, dst, precision="high_precision")
+            pto.tile.fmod(src0, src1, dst, precision="precision_0ulp_ftz_false")
+        tfmod_op.assert_called_once_with(src0, src1, dst, precision="precision_0ulp_ftz_false")
 
         src, scalar, dst = object(), 3.0, object()
         with patch_ops("tfmods") as tfmods_op:
@@ -1484,8 +1485,8 @@ class VectorCubeSurfaceTest(unittest.TestCase):
         tmp = object()
         scalar = 3.0
         with patch_ops("trem") as trem_op:
-            pto.tile.rem(src0, src1, dst, tmp=tmp, precision="high_precision")
-        trem_op.assert_called_once_with(src0, src1, dst, tmp=tmp, precision="high_precision")
+            pto.tile.rem(src0, src1, dst, tmp=tmp, precision="precision_0ulp_ftz_false")
+        trem_op.assert_called_once_with(src0, src1, dst, tmp=tmp, precision="precision_0ulp_ftz_false")
 
         with patch_ops("trems") as trems_op:
             pto.tile.rems(src0, scalar, dst)
@@ -1545,28 +1546,20 @@ class VectorCubeSurfaceTest(unittest.TestCase):
                 _ops.tsels(mask, src, scalar, dst, tmp=tmp)
             tsels_op.assert_called_once_with(mask, src, coerced_scalar, dst, tmp=tmp)
 
-    def test_tile_row_reductions_expose_optional_tmp_and_synthesize_one(self):
+    def test_tile_non_arg_row_reductions_expose_optional_tmp(self):
         src = SimpleNamespace(type="src_ty")
         dst = object()
         tmp = object()
         synthesized_tmp = object()
 
-        row_cases = [
+        for name, low_level_name in (
             ("rowsum", "trowsum"),
             ("rowmax", "trowmax"),
             ("rowmin", "trowmin"),
             ("rowprod", "trowprod"),
-            ("rowargmax", "trowargmax"),
-            ("rowargmin", "trowargmin"),
-        ]
-
-        for name, low_level_name in row_cases:
+        ):
             with self.subTest(func=name):
-                signature = inspect.signature(getattr(pto.tile, name))
-                self.assertEqual(list(signature.parameters.keys()), ["src", "dst", "tmp"])
-                self.assertEqual(signature.parameters["tmp"].kind, inspect.Parameter.KEYWORD_ONLY)
-                self.assertIsNone(signature.parameters["tmp"].default)
-
+                self._assert_row_reduction_signature(name, ["src", "dst", "tmp"])
                 with patch_ops("unwrap_surface_value", side_effect=_identity), \
                      patch_ops("alloc_tile", return_value=synthesized_tmp) as alloc_tile, \
                      patch_ops(low_level_name) as low_level_op:
@@ -1631,6 +1624,19 @@ class VectorCubeSurfaceTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "unsupported tile mask pattern"):
             pto.tile.gather(src, dst, mask_pattern="PAT_ALL", axis="row")
+
+    def test_tile_unit_flag_phase_forwarding(self):
+        src, dst, phase = object(), object(), object()
+        with patch_ops("unwrap_surface_value", side_effect=_identity), \
+             patch.object(pto_dialect, "TMovOp") as mov_op, \
+             patch.object(pto_dialect, "TMatmulMxBiasOp") as matmul_op, \
+             patch.object(pto_dialect, "TGemvMxBiasOp") as gemv_op:
+            pto.tile.mov(src, dst, st_phase=phase)
+            _ops_tile.tmatmul_mx_bias(src, src, src, src, src, dst, acc_phase=phase)
+            pto.tile.gemv_mx_bias(src, src, src, src, src, dst, acc_phase=phase)
+        self.assertIs(mov_op.call_args.kwargs["stPhase"], phase)
+        self.assertIs(matmul_op.call_args.kwargs["accPhase"], phase)
+        self.assertIs(gemv_op.call_args.kwargs["accPhase"], phase)
 
     def test_tile_mov_accepts_acc_to_vec_mode(self):
         src = object()
@@ -1704,10 +1710,10 @@ class VectorCubeSurfaceTest(unittest.TestCase):
              patch.object(_ops._pto, "sync_set") as sync_set_op, \
              patch.object(_ops._pto, "sync_wait") as sync_wait_op:
             for case in cases:
-                func, args, kwargs, context, *expected_range = case
-                with self.subTest(func=func.__name__, event_id=kwargs.get("event_id", args[-1])):
+                operation, args, kwargs, context, *expected_range = case
+                with self.subTest(operation=operation.__name__, event_id=kwargs.get("event_id", args[-1])):
                     with self.assertRaises(ValueError) as exc:
-                        func(*args, **kwargs)
+                        operation(*args, **kwargs)
                     message = str(exc.exception)
                     self.assertIn(context, message)
                     self.assertIn(expected_range[0] if expected_range else "[0, 7]", message)
@@ -1753,10 +1759,10 @@ class VectorCubeSurfaceTest(unittest.TestCase):
 
         with patch.object(_ops._pto, "sync_set") as sync_set_op, \
              patch.object(_ops._pto, "sync_wait") as sync_wait_op:
-            for func, args, context, expected, actual in cases:
-                with self.subTest(func=func.__name__, pipe=args[0]):
+            for operation, args, context, expected, actual in cases:
+                with self.subTest(operation=operation.__name__, pipe=args[0]):
                     with self.assertRaises(ValueError) as exc:
-                        func(*args)
+                        operation(*args)
                     message = str(exc.exception)
                     self.assertIn(context, message)
                     self.assertIn(expected, message)
@@ -2163,6 +2169,75 @@ class VectorCubeSurfaceTest(unittest.TestCase):
         self.assertEqual(str(reserve_op.call_args.args[2]), "#pto.address_space<vec>")
         self.assertEqual(reserve_op.call_args.args[3], True)
         self.assertEqual(import_op.call_args.args, ("fifo", "vector_kernel"))
+
+    def test_mte_l1_l0a_3d_dynamic_geometry_requires_explicit_stride_pair(self):
+        # The (repeat_source_stride, dst_stride) pair travels together at IR
+        # level; when only one is supplied the other is derived from the
+        # geometry, which must then be compile-time constants. A dynamic (SSA)
+        # geometry with a half pair must fail fast instead of silently
+        # deriving nonsense defaults.
+        source = object()
+        destination = object()
+        dynamic = object()  # stands for a dynamic SSA value
+
+        def coerce(value, *, context):
+            return value
+
+        with patch_ops("_require_explicit_mode"), \
+             patch_ops("unwrap_surface_value", side_effect=_identity), \
+             patch_ops("_coerce_i64", side_effect=coerce), \
+             patch.object(pto_dialect, "MteL1L0a3dOp") as load_3d:
+            with self.assertRaisesRegex(
+                TypeError, "pass both repeat_source_stride and dst_stride"
+            ):
+                pto.mte_l1_l0a_3d(
+                    source,
+                    destination,
+                    fmap_h=dynamic,
+                    fmap_w=dynamic,
+                    filter_h=dynamic,
+                    filter_w=dynamic,
+                    channel_size=dynamic,
+                    repeat_source_stride=16,
+                    dst_stride=None,
+                )
+            load_3d.assert_not_called()
+
+    def test_mte_l1_l0a_3d_derives_missing_stride_from_constant_geometry(self):
+        # Full geometry constants with only dst_stride given: the expansion
+        # still gets a complete pair, so the wrapper IR keeps both operands.
+        source = object()
+        destination = object()
+
+        def coerce(value, *, context):
+            return f"{context}:{value}"
+
+        with patch_ops("_require_explicit_mode"), \
+             patch_ops("unwrap_surface_value", side_effect=_identity), \
+             patch_ops("_coerce_i64", side_effect=coerce), \
+             patch.object(pto_dialect, "MteL1L0a3dOp") as load_3d:
+            pto.mte_l1_l0a_3d(
+                source,
+                destination,
+                fmap_h=8,
+                fmap_w=8,
+                filter_h=3,
+                filter_w=3,
+                channel_size=16,
+                dst_stride=4,
+            )
+        operands = load_3d.call_args.args
+        # M = 6x6 = 36 -> repeat_source_stride = ceil(36/16) = 3 16-row blocks.
+        self.assertEqual(operands[20], "mte_l1_l0a_3d repeat_source_stride:3")
+        self.assertEqual(operands[21], "mte_l1_l0a_3d dst_stride:4")
+
+    def _assert_row_reduction_signature(self, name, parameters):
+        signature = inspect.signature(getattr(pto.tile, name))
+        self.assertEqual(list(signature.parameters), parameters)
+        self.assertEqual(
+            signature.parameters["tmp"].kind, inspect.Parameter.KEYWORD_ONLY
+        )
+        self.assertIsNone(signature.parameters["tmp"].default)
 
 
 if __name__ == "__main__":

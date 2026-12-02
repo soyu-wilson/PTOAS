@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "VMIInternal.h"
+#include <cstdlib>
 
 using namespace mlir;
 using namespace mlir::pto;
@@ -120,6 +121,17 @@ lookupVMIFpToFpContract(Type srcElem, Type dstElem) {
                             /*allowedRndModes=*/StringRef()};
   }
   if (srcBits != dstBits) {
+    // f32 -> f16 / f32 -> bf16 (32->16 narrow): direct physical F2F form
+    // whose A5 profile only encodes R/A/Z.  There is no half-up (H) form
+    // for these pairs, so H is rejected here instead of failing later in
+    // the backend instruction selector.
+    bool srcIsF32 = srcElem.isF32();
+    bool dstIsSixteenBitFloat = dstElem.isF16() || dstElem.isBF16();
+    if (srcIsF32 && dstIsSixteenBitFloat) {
+      return VMIFpToFpContract{/*requiresRnd=*/false, /*requiresSat=*/true,
+                              /*requiresPart=*/false,
+                              /*allowedRndModes=*/"RAZ"};
+    }
     return std::nullopt;
   }
   // bf16 -> f16: same-width, rnd, sat, no part.
@@ -1030,18 +1042,19 @@ mapDensePartIndexToLogicalLane(int64_t elementCount, int64_t factor,
   return logicalLane;
 }
 
-int64_t getDenseLogicalLanesInPart(int64_t elementCount, int64_t factor,
-                                          int64_t blockElems, int64_t part) {
-  int64_t maxIndex = -1;
-  for (int64_t lane = 0; lane < elementCount; ++lane) {
-    int64_t lanePart = 0;
-    std::optional<int64_t> index = mapDenseLogicalLaneToPartIndex(
-        elementCount, factor, blockElems, lane, lanePart);
-    if (index && lanePart == part) {
-      maxIndex = std::max(maxIndex, *index);
+int64_t getDenseLogicalLanesInPart(int64_t elementCount, int64_t factor, int64_t blockElems, int64_t part)
+{
+    if (blockElems <= 0 || factor <= 0 || elementCount <= 0 || part < 0 || part >= factor) {
+        return 0;
     }
-  }
-  return maxIndex + 1;
+    // Full blocks rotate across the parts. The next part owns the partial block.
+    const auto blocks = std::div(elementCount, blockElems);
+    const auto rounds = std::div(blocks.quot, factor);
+    int64_t lanes = rounds.quot * blockElems;
+    if (part < rounds.rem) {
+        return lanes + blockElems;
+    }
+    return part == rounds.rem ? lanes + blocks.rem : lanes;
 }
 
 LogicalResult verifyReductionGroupAndPmode(

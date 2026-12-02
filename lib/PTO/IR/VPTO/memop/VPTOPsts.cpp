@@ -22,11 +22,10 @@ void PstsOp::getEffects(
 }
 
 LogicalResult PstsOp::verify() {
-  return verifyPredicateStoreOp(
-      *this, [&]() -> LogicalResult {
-        if (!getOffset().getType().isIndex()) {
-          return emitOpError("requires index offset");
+    return verifyPredicateStoreOp(*this, [&]() -> LogicalResult {
+        if (!isElementOffsetType(getOffset().getType())) {
+            return emitOpError("requires an index, i32 or i64 element offset");
         }
         return success();
-      });
+    });
 }

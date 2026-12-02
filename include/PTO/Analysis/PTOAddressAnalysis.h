@@ -48,18 +48,21 @@ struct PTOAddressExpr {
 };
 
 /// Prove that a pointer plus an element offset is aligned to the requested
-/// byte boundary. Pointer block arguments retain their address-space ABI
-/// alignment assumption. An explicit pto.alignment guarantee can also prove
-/// alignment without tracing an opaque pointer's origin. Derived addptr/cast
-/// expressions and access offsets still require a proven byte remainder.
+/// byte boundary. An explicit pto.alignment guarantee can prove pointer
+/// alignment without tracing its origin. Callers can disable the default
+/// address-space ABI alignment assumption for pointer block arguments.
+/// Derived pointer arithmetic and access offsets still require a proven
+/// byte remainder.
 bool isKnownAddressAligned(Value pointer, Value elementOffset,
-                           Type elementType, int64_t alignmentBytes);
+                           Type elementType, int64_t alignmentBytes,
+                           bool assumeAlignedBlockArguments = true);
 
 /// Return the proven byte remainder of a pointer plus an element offset for
 /// the requested byte boundary. Unknown remainders return std::nullopt.
 std::optional<int64_t>
 getKnownAddressRemainderBytes(Value pointer, Value elementOffset,
-                              Type elementType, int64_t alignmentBytes);
+                              Type elementType, int64_t alignmentBytes,
+                              bool assumeAlignedBlockArguments = true);
 
 /// Return the proven byte difference `to - from` for pointers with the same
 /// element type and root pointer. Unknown or non-affine differences return
@@ -96,7 +99,7 @@ public:
   /// value-preservation proof. Unproven source operations stay opaque.
   PTOAnalysisResult<PTOTypedExprRef>
   getDifferenceBytes(const PTOAddressExpr &from,
-                     const PTOAddressExpr &to);
+                     const PTOAddressExpr &to, bool retainCastBoundaries = false);
 
   PTOValueEvolutionAnalysis &getValueEvolution() { return valueEvolution; }
 
@@ -105,7 +108,7 @@ private:
                                                      scf::ForOp loop);
   PTOAnalysisResult<PTOTypedExprRef>
   getPointerDifference(const PTOAddressExpr &from,
-                       const PTOAddressExpr &to);
+                       const PTOAddressExpr &to, bool retainCastBoundaries = false);
   // Byte delta contributed by an address's post-update offset across `loop`;
   // returns constant zero when the address has no offset.
   PTOAnalysisResult<PTOTypedExprRef>
@@ -113,7 +116,7 @@ private:
   // Byte value of a post-update offset as a domain-free point expression;
   // returns constant zero when `offset` is absent.
   PTOAnalysisResult<PTOTypedExprRef>
-  getOffsetPointBytes(const std::optional<PTOTypedAddressOffset> &offset);
+  getOffsetPointBytes(const std::optional<PTOTypedAddressOffset> &offset, bool retainCastBoundaries);
 
   func::FuncOp func;
   PTOValueEvolutionAnalysis &valueEvolution;

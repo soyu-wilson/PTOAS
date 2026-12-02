@@ -51,10 +51,12 @@
 #include "PTO/Support/CodeConstants.h"
 #include "PTO/IR/PTO.h"
 #include "PTO/IR/PTOTypeUtils.h"
+#include "PTO/Transforms/Tf32ModeSupport.h"
 #include "PTO/Transforms/Passes.h"
 #include "PTO/Transforms/TileLibService.h"
 #include "PTO/Transforms/TileOpExpansionUtils.h"
 #include "Utils.h"
+#include "ArgReductionTemplateUtils.h"
 
 namespace mlir {
 namespace pto {
@@ -453,13 +455,7 @@ static std::optional<std::string> getTCvtRoundModeString(pto::TCvtOp op) {
 }
 
 static StringRef getPrecisionTypeString(pto::DivPrecision precision) {
-  switch (precision) {
-  case pto::DivPrecision::Default:
-    return "default";
-  case pto::DivPrecision::HighPrecision:
-    return "high_precision";
-  }
-  llvm_unreachable("unknown DivPrecision");
+  return pto::getDivAlgoToken(precision);
 }
 
 static StringRef getPrecisionTypeString(pto::ExpPrecision precision) {
@@ -513,8 +509,8 @@ static StringRef getPrecisionTypeString(pto::SqrtPrecision precision) {
 }
 
 // MUST stay in sync with template behavior. Adding an op here without a real
-// high_precision code path would silence the warning while preserving default
-// behavior.
+// software-algorithm code path would silence the warning while preserving
+// default behavior.
 static const llvm::StringSet<> &highPrecisionImplementedOps() {
   static const llvm::StringSet<> kImplementedOps{
     "pto.tlog",
@@ -533,18 +529,19 @@ static const llvm::StringSet<> &highPrecisionImplementedOps() {
 // otherwise. Only the first matching op type applies.
 template <typename OpT, typename PrecisionT>
 static std::optional<std::pair<std::string, std::string>>
-tryGetPrecisionTypeAttr(Operation *op, PrecisionT highPrecision) {
+tryGetPrecisionTypeAttr(Operation *op, PrecisionT softwarePrecision) {
   auto typed = dyn_cast<OpT>(op);
   if (!typed) {
     return std::nullopt;
   }
   PrecisionT precision = typed.getPrecisionType();
-  if (precision == highPrecision &&
+  if (precision == softwarePrecision &&
       !highPrecisionImplementedOps().contains(op->getName().getStringRef())) {
     StringRef opName = op->getName().getStringRef();
     llvm::errs() << "warning: '" << opName << "' op " << opName
-                 << ": precisionType = high_precision requested but not yet "
-                    "implemented; falling back to default behavior\n";
+                 << ": precisionType = " << getPrecisionTypeString(precision)
+                 << " requested but not yet implemented; falling back to "
+                    "default behavior\n";
   }
   return std::pair<std::string, std::string>(
       "precisionType", getPrecisionTypeString(precision).str());
@@ -554,14 +551,14 @@ static std::string getTRandomRoundsString(pto::TRandomOp op) {
   return std::to_string(op.getRounds());
 }
 
-// Appends the round_mode context attr for a TCvt op, when present.
-static void appendTCvtRoundModeAttr(
-    pto::TCvtOp tcvt,
-    SmallVectorImpl<std::pair<std::string, std::string>> &attrs) {
-  std::optional<std::string> roundMode = getTCvtRoundModeString(tcvt);
-  if (roundMode) {
-    attrs.emplace_back("round_mode", *roundMode);
-  }
+// Appends the round_mode / sat_mode context attrs for a TCvt op.
+static void appendTCvtContextAttrs(pto::TCvtOp tcvt, SmallVectorImpl<std::pair<std::string, std::string>>& attrs)
+{
+    std::optional<std::string> roundMode = getTCvtRoundModeString(tcvt);
+    if (roundMode) {
+        attrs.emplace_back("round_mode", *roundMode);
+    }
+    attrs.emplace_back("sat_mode", stringifySaturationMode(tcvt.getSatMode()).str());
 }
 
 // Returns the cmp_mode context attr for TCmpOp / TCmpSOp, when present.
@@ -661,13 +658,13 @@ static void appendPrecisionAttrs(
       (precisionAttr = tryGetPrecisionTypeAttr<pto::TRsqrtOp>(
            op, pto::RsqrtPrecision::HighPrecision)) ||
       (precisionAttr = tryGetPrecisionTypeAttr<pto::TDivOp>(
-           op, pto::DivPrecision::HighPrecision)) ||
+           op, pto::DivPrecision::Precision0UlpFtzTrue)) ||
       (precisionAttr = tryGetPrecisionTypeAttr<pto::TDivSOp>(
-           op, pto::DivPrecision::HighPrecision)) ||
+           op, pto::DivPrecision::Precision0UlpFtzTrue)) ||
       (precisionAttr = tryGetPrecisionTypeAttr<pto::TRowExpandDivOp>(
-           op, pto::DivPrecision::HighPrecision)) ||
+           op, pto::DivPrecision::Precision0UlpFtzTrue)) ||
       (precisionAttr = tryGetPrecisionTypeAttr<pto::TColExpandDivOp>(
-           op, pto::DivPrecision::HighPrecision))) {
+           op, pto::DivPrecision::Precision0UlpFtzTrue))) {
     attrs.emplace_back(std::move(*precisionAttr));
   }
 }
@@ -676,7 +673,7 @@ static LogicalResult appendOpContextAttrs(
     Operation *op,
     SmallVectorImpl<std::pair<std::string, std::string>> &attrs) {
   if (auto tcvt = dyn_cast<pto::TCvtOp>(op)) {
-    appendTCvtRoundModeAttr(tcvt, attrs);
+    appendTCvtContextAttrs(tcvt, attrs);
   }
   if (auto trandom = dyn_cast<pto::TRandomOp>(op)) {
     attrs.emplace_back("rounds", getTRandomRoundsString(trandom));
@@ -959,14 +956,19 @@ static std::optional<OperandTypeInfo> buildOperandTypeInfo(Value value) {
   return buildScalarOperandTypeInfo(value, ty);
 }
 
+static SmallVector<Value, mlir::pto::kValue4> getTileLibOperands(Operation* op)
+{
+    return pto::detail::getArgReductionTemplateOperands(op);
+}
 
 static FailureOr<SpecKey> buildSpecKey(Operation *op) {
   SpecKey key;
   key.opName = getTileOpName(op).str();
   key.targetArch = getTargetArchString(op);
 
-  for (unsigned i = 0; i < op->getNumOperands(); ++i) {
-    auto info = buildOperandTypeInfo(op->getOperand(i));
+  SmallVector<Value, mlir::pto::kValue4> operands = getTileLibOperands(op);
+  for (Value operand : operands) {
+    auto info = buildOperandTypeInfo(operand);
     if (!info) {
       op->emitError("ExpandTileOp: cannot build specialization key for this "
                     "operand schema");
@@ -1432,6 +1434,10 @@ LogicalResult ExpandState::expandTileOpsInFunction(func::FuncOp func,
   });
 
   for (auto *op : tileOps) {
+    if (isa<pto::TLoadOp, pto::TStoreOp>(op) && op->hasAttr("l2_hint")) {
+      return op->emitOpError(
+          "cannot expand l2_hint through TileLib; use the EmitC backend");
+    }
     auto specKey = buildSpecKey(op);
     if (failed(specKey)) {
       return failure();
@@ -1451,15 +1457,15 @@ LogicalResult ExpandState::expandTileOpsInFunction(func::FuncOp func,
     // partition_tensor_view), insert an unrealized_conversion_cast bridge.
     // FoldTileBufIntrinsics will later resolve these casts.
     builder.setInsertionPoint(op);
-    SmallVector<Value> operands;
+    SmallVector<Value, mlir::pto::kValue4> operands = getTileLibOperands(op);
     auto fnArgTypes = dslFn.getArgumentTypes();
-    for (unsigned i = 0; i < op->getNumOperands(); ++i) {
-      Value operand = op->getOperand(i);
+    for (unsigned i = 0; i < operands.size(); ++i) {
+      Value operand = operands[i];
       if (i < fnArgTypes.size() && operand.getType() != fnArgTypes[i]) {
         operand = bridgeOperandToType(builder, op->getLoc(), operand,
                                       fnArgTypes[i]);
       }
-      operands.push_back(operand);
+      operands[i] = operand;
     }
     builder.create<func::CallOp>(op->getLoc(), dslFn, operands);
     op->erase();
@@ -1471,41 +1477,72 @@ LogicalResult ExpandState::expandTileOpsInFunction(func::FuncOp func,
 // ============================================================================
 // Main entry point.
 // ============================================================================
-void ExpandTileOpPass::runOnOperation() {
-  ModuleOp mod = getOperation();
-  MLIRContext *ctx = &getContext();
 
-  bool hasExpandableOps = false;
-  mod.walk([&hasExpandableOps](Operation *op) {
-    if (pto::isTileLibExpandableOp(op)) {
-      hasExpandableOps = true;
-      return WalkResult::interrupt();
+// Per-operation HF32 rounding (`tf32_mode`) is lowered by the EmitC backend
+// only: the TileLib templates expanded here do not model it yet, and every other
+// op has no HF32 semantics at all. Reject both loudly instead of silently
+// dropping the precision request on the floor.
+static LogicalResult rejectUnsupportedTf32Mode(ModuleOp mod)
+{
+    WalkResult walk = mod.walk([](Operation *op) -> WalkResult {
+        if (!op->hasAttr("tf32_mode")) {
+            return WalkResult::advance();
+        }
+        if (isa<pto::TMatmulOp, pto::TMatmulAccOp, pto::TMatmulBiasOp>(op)) {
+            op->emitOpError()
+                << "tf32_mode is not supported by the vpto backend yet; "
+                << "use --pto-backend=emitc";
+            return WalkResult::interrupt();
+        }
+        if (failed(pto::verifyTf32ModeSupported(op))) {
+            return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+    });
+    return walk.wasInterrupted() ? failure() : success();
+}
+
+void ExpandTileOpPass::runOnOperation()
+{
+    ModuleOp mod = getOperation();
+    MLIRContext *ctx = &getContext();
+
+    if (failed(rejectUnsupportedTf32Mode(mod))) {
+        signalPassFailure();
+        return;
     }
-    return WalkResult::advance();
-  });
-  if (!hasExpandableOps) {
-    return;
-  }
 
-  std::shared_ptr<pto::TileLibService> tileLibService =
-      pto::TileLibRuntime::getService();
-  if (!tileLibService) {
-    mod.emitError("ExpandTileOp requires an initialized PTODSL runtime");
-    signalPassFailure();
-    return;
-  }
-
-  ExpandState state;
-  state.tileLibService = tileLibService;
-
-  for (auto func : mod.getOps<func::FuncOp>()) {
-    if (func.isExternal()) {
-      continue;
+    bool hasExpandableOps = false;
+    mod.walk([&hasExpandableOps](Operation *op) {
+        if (pto::isTileLibExpandableOp(op)) {
+            hasExpandableOps = true;
+            return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+    });
+    if (!hasExpandableOps) {
+        return;
     }
-    if (failed(state.expandTileOpsInFunction(func, mod, ctx))) {
-      return signalPassFailure();
+
+    std::shared_ptr<pto::TileLibService> tileLibService =
+        pto::TileLibRuntime::getService();
+    if (!tileLibService) {
+        mod.emitError("ExpandTileOp requires an initialized PTODSL runtime");
+        signalPassFailure();
+        return;
     }
-  }
+
+    ExpandState state;
+    state.tileLibService = tileLibService;
+
+    for (auto func : mod.getOps<func::FuncOp>()) {
+        if (func.isExternal()) {
+            continue;
+        }
+        if (failed(state.expandTileOpsInFunction(func, mod, ctx))) {
+            return signalPassFailure();
+        }
+    }
 }
 
 } // namespace

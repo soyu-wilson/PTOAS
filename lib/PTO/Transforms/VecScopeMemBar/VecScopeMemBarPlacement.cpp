@@ -16,6 +16,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "PTO/Support/CodeConstants.h"
 #include "PTO/Transforms/VecScopeMemBar/VecScopeMemBarPlacement.h"
 
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -42,19 +43,22 @@ namespace {
 // last id here would hide obligations from the redundancy checker.
 struct BarrierKindHazards {
     MemBarKind kind = MemBarKind::VV_ALL;
-    SmallVector<unsigned, 4> hazards;
+    SmallVector<unsigned, mlir::pto::kValue4> hazards;
 };
 
 // An insertion anchor keyed by the op it precedes, for de-duplication.
+// The separate sentinel tag gives DenseMap its reserved keys without forging
+// Operation pointers from integers.
 struct AnchorKey {
     Operation* op;
-    bool operator==(const AnchorKey& o) const { return op == o.op; }
+    unsigned sentinel = 0;
+    bool operator==(const AnchorKey& o) const { return sentinel == o.sentinel && op == o.op; }
 };
 
 struct AnchorKeyInfo {
-    static AnchorKey getEmptyKey() { return {reinterpret_cast<Operation*>(1)}; }
-    static AnchorKey getTombstoneKey() { return {reinterpret_cast<Operation*>(2)}; }
-    static unsigned getHashValue(const AnchorKey& a) { return llvm::hash_value(a.op); }
+    static AnchorKey getEmptyKey() { return {nullptr, 1}; }
+    static AnchorKey getTombstoneKey() { return {nullptr, 2}; }
+    static unsigned getHashValue(const AnchorKey& a) { return llvm::hash_combine(a.op, a.sentinel); }
     static bool isEqual(const AnchorKey& a, const AnchorKey& b) { return a == b; }
 };
 
@@ -75,7 +79,8 @@ static void sortUniqueHazards(SmallVectorImpl<unsigned>& hazards)
 static bool barrierCovers(MemBarKind covering, MemBarKind covered)
 {
     const auto family = [](MemBarKind kind) { return static_cast<unsigned>(kind) / 4; };
-    return covering == covered || (family(covering) == family(covered) && static_cast<unsigned>(covering) % 4 == 0);
+    return covering == covered ||
+           (family(covering) == family(covered) && static_cast<unsigned>(covering) % mlir::pto::kValue4 == 0);
 }
 
 static bool coveredByExisting(
@@ -128,7 +133,7 @@ static bool coveredByExisting(
 struct AnchorPlacements {
     DenseMap<AnchorKey, SmallVector<BarrierKindHazards>, AnchorKeyInfo> kinds;
     DenseSet<AnchorKey, AnchorKeyInfo> latchAnchors;
-    SmallVector<Operation*, 8> order;
+    SmallVector<Operation*, mlir::pto::kValue8> order;
 };
 
 // Register one hazard at an anchor: track the kinds merged at the anchor and
@@ -206,7 +211,7 @@ static void materializeBarriers(const AnchorPlacements& placements, VecScopeMemB
             bp.anchor = anchor;
             bp.kind = entry.kind;
             bp.resolvedHazards.assign(entry.hazards.begin(), entry.hazards.end());
-            bp.anchorKind = placements.latchAnchors.count({anchor}) ? BarrierAnchorKind::BeforeLoopTerminator :
+            bp.anchorKind = placements.latchAnchors.count({anchor}) != 0 ? BarrierAnchorKind::BeforeLoopTerminator :
                                                                       BarrierAnchorKind::BeforeOperation;
             sortUniqueHazards(bp.resolvedHazards);
             plan.barriers.push_back(std::move(bp));
@@ -221,11 +226,11 @@ static void normalizeBarriers(VecScopeMemBarPlan& plan)
     SmallVector<BarrierPlacement> merged;
     for (const auto& barrier : plan.barriers) {
         unsigned family = static_cast<unsigned>(barrier.kind) / 4;
-        auto existing = llvm::find_if(merged, [&](const BarrierPlacement& other) {
+        auto existing = llvm::find_if(merged, [&barrier, &family](const BarrierPlacement& other) {
             return other.anchor == barrier.anchor && static_cast<unsigned>(other.kind) / 4 == family;
         });
         if (existing != merged.end()) {
-            existing->kind = static_cast<MemBarKind>(family * 4);
+            existing->kind = static_cast<MemBarKind>(family * mlir::pto::kValue4);
             for (unsigned id : barrier.resolvedHazards) {
                 appendUniqueHazard(existing->resolvedHazards, id);
             }
@@ -236,8 +241,8 @@ static void normalizeBarriers(VecScopeMemBarPlan& plan)
         auto adjacent = dyn_cast_or_null<pto::MemBarOp>(barrier.anchor->getPrevNode());
         if (adjacent) {
             MemBarKind kind = adjacent.getKind().getKind();
-            if (static_cast<unsigned>(kind) / 4 == family && kind != barrier.kind) {
-                merged.back().kind = static_cast<MemBarKind>(family * 4);
+            if (static_cast<unsigned>(kind) / mlir::pto::kValue4 == family && kind != barrier.kind) {
+                merged.back().kind = static_cast<MemBarKind>(family * mlir::pto::kValue4);
             }
         }
     }

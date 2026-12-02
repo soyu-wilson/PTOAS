@@ -12,8 +12,11 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 
 #include "PTO/Transforms/InsertSync/InsertSyncAnalysis.h"
+#include "PTO/Transforms/InsertSync/InsertSyncDebug.h"
+#include "ColumnBroadcastSyncUtils.h"
 #include "PTO/IR/PTO.h"
 #include "PTO/IR/PTOMultiBuffer.h"
+#include "PTO/IR/PTOSyncUtils.h"
 #include "PTO/IR/PTOTypeUtils.h"
 #include "PTO/Support/CodeConstants.h"
 #include "PTO/Transforms/InsertSync/SyncCommon.h"
@@ -25,7 +28,6 @@
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <algorithm>
@@ -214,32 +216,6 @@ static bool containsExactAccess(const SmallVector<const BaseMemInfo *> &infos,
   });
 }
 
-static bool overwritesColumnBroadcastInput(
-    const CompoundInstanceElement *writer,
-    const CompoundInstanceElement *reader,
-    MemoryDependentAnalyzer &memAnalyzer) {
-  if (!reader->elementOp) {
-    return false;
-  }
-  Value broadcast = llvm::TypeSwitch<Operation *, Value>(reader->elementOp)
-      .Case<TColExpandOp>([](auto op) { return op.getSrc(); })
-      .Case<TColExpandAddOp, TColExpandMulOp, TColExpandDivOp,
-            TColExpandSubOp, TColExpandExpdifOp, TColExpandMaxOp,
-            TColExpandMinOp>([](auto op) { return op.getSrc1(); })
-      .Default([](Operation *) { return Value{}; });
-  if (!broadcast) {
-    return false;
-  }
-  SmallVector<const BaseMemInfo *> broadcastReads;
-  for (const BaseMemInfo *info : reader->useVec) {
-    if (info->baseBuffer == broadcast) {
-      broadcastReads.push_back(info);
-    }
-  }
-  DepBaseMemInfoPairVec dependencies;
-  return memAnalyzer.DepBetween(writer->defVec, broadcastReads, dependencies);
-}
-
 static bool isErasedA5VectorBarrier(func::FuncOp func,
                                     const SyncOperation *sync) {
   return isTargetArchA5(func) &&
@@ -273,6 +249,13 @@ static bool isTLoadToTLoadWAWExempt(const CompoundInstanceElement *nowCompound,
 
 void InsertSyncAnalysis::Run(bool insertBarAllAtLast) {
   syncIndex_ = syncOperations_.size();
+
+  // The unit-flag model is structural and does not change while the insertion
+  // runs; build it once so every dependency query shares the same region tree.
+  ufTokenModel_ = std::make_unique<UFTokenModel>(syncIR_);
+  ufTokenModel_->build();
+  InitializeUFOrderedCompounds();
+  ufTokenModel_->emitDeadlockDiagnostics();
 
   for (auto &nowElement : syncIR_) {
     if (auto *nowCompound =
@@ -341,6 +324,7 @@ void InsertSyncAnalysis::InsertBackForSync(
       nowCompound->kPipeValue, nowCompound->opName);
   backCompound->compoundCoreType = nowCompound->compoundCoreType;
   backCompound->elementOp = nowCompound->elementOp;
+  backCompound->ufInfo = nowCompound->ufInfo;
 
   auto *backCompoundPtr = backCompound.get();
   backSyncIr.emplace_back(std::move(backCompound));
@@ -362,22 +346,31 @@ void InsertSyncAnalysis::InsertBackForSync(
 bool InsertSyncAnalysis::IsNoNeedToInsertSync(
     const CompoundInstanceElement *nowCompound,
     const CompoundInstanceElement *frontCompound, bool isBackwardDep) const {
-  const PipelineType frontPipe = frontCompound->kPipeValue;
-  const PipelineType nowPipe = nowCompound->kPipeValue;
-  if (frontPipe == nowPipe && frontPipe == PipelineType::PIPE_S) {
-    return true;
-  }
+    const PipelineType frontPipe = frontCompound->kPipeValue;
+    const PipelineType nowPipe = nowCompound->kPipeValue;
+    if (frontPipe == nowPipe && frontPipe == PipelineType::PIPE_S) {
+        return true;
+    }
 
-  if (nowCompound->elementOp == frontCompound->elementOp && !isBackwardDep) {
-    return true;
-  }
+    // A5 orders M-pipe dependencies. A3 small-output matmul pairs still
+    // require memory analysis, including loop-carried dependencies.
+    if (frontPipe == PipelineType::PIPE_M && nowPipe == frontPipe &&
+        (isTargetArchA5(func_) ||
+         (isTargetArchA3(func_) &&
+          !requiresA3MatmulDependencyBarrier(frontCompound->elementOp, nowCompound->elementOp)))) {
+        return true;
+    }
 
-  // Do not short-circuit same-pipe pairs here. If a real memory dependency is
-  // present, MemAnalyze will insert a PIPE_BARRIER to serialize that pipe,
-  // matching the "bar_v/bar_m" style intra-pipe synchronization expected by
-  // higher-level frontends.
+    if (nowCompound->elementOp == frontCompound->elementOp && !isBackwardDep) {
+        return true;
+    }
 
-  return false;
+    // Other same-pipe pairs still need analysis. If a real memory dependency is
+    // present, MemAnalyze will insert a PIPE_BARRIER to serialize that pipe,
+    // matching the intra-pipe synchronization expected by
+    // higher-level frontends.
+
+    return false;
 }
 
 void InsertSyncAnalysis::InsertSeqSync(
@@ -516,31 +509,25 @@ void InsertSyncAnalysis::InsertSync(
 //===----------------------------------------------------------------------===//
 // Affine-disjoint carried accesses
 //===----------------------------------------------------------------------===//
-//
 // An access has no loop-carried dependence on itself when it moves far enough per
 // iteration that the memory two iterations touch never meets. This proves that for
 // a `pto.partition_view` whose offset is affine in the induction variable of the loop
 // whose back edge carries the dependence, which is the shape a store walking a tensor
-// takes.
-//
-// Every condition is cumulative and the default is to keep the sync: each helper
+// takes. Every condition is cumulative and the default is to keep the sync: each helper
 // refuses the moment an input is not a compile-time constant.
 
 /// The `scf.for` whose back edge `forEndIndex` denotes, or null.
-///
 /// THE INNERMOST ENCLOSING LOOP IS THE WRONG ANSWER, and silently so. A carried
 /// dependence is analysed once per back edge, and for an access inside a nest the
 /// outer back edge and the inner one are different questions: inner iterations can
 /// be disjoint while the outer loop restarts and revisits the same addresses. Proving
 /// disjointness against the innermost enclosing loop therefore answers the inner
 /// question and applies the result to whichever edge is under analysis.
-///
 /// `forEndIndex` indexes `syncIR_`, and its element is the loop's LOOP_END marker.
 /// `UpdateForOpInfo` records the op on both markers, so the loop is recovered exactly
 /// rather than inferred. Note the index refers to `syncIR_` even while a back edge is
 /// being analysed over the copied body slice, so it must not be resolved against the
 /// SyncIRs the current traversal happens to walk.
-///
 /// Null on every path that does not resolve to an `scf.for`: an out-of-range index, an
 /// element that is not a loop, a loop marker with no op, and an `scf.while`, which
 /// reaches the same element type through `UpdateWhileOpInfo`. Callers must treat null
@@ -556,6 +543,24 @@ static scf::ForOp carryingForOf(const SyncIRs &syncIR, const std::optional<unsig
   return dyn_cast<scf::ForOp>(loopEl->elementOp);
 }
 
+/// True when the back edge denoted by `forEndIndex` can take part in the UF
+/// proof. `scf.for` and `scf.while` both qualify; the token model checks the
+/// while body's before/after summaries and exit-state consistency.
+static bool isUFSupportedCarryingLoop(
+    const SyncIRs &syncIR, const std::optional<unsigned> &forEndIndex) {
+  const bool invalidIndex =
+      !forEndIndex.has_value() || forEndIndex.value() >= syncIR.size();
+  if (invalidIndex) {
+    return false;
+  }
+  const auto *loopEl =
+      dyn_cast_or_null<LoopInstanceElement>(syncIR[forEndIndex.value()].get());
+  if (!loopEl || !loopEl->elementOp) {
+    return false;
+  }
+  return isa<scf::ForOp, scf::WhileOp>(loopEl->elementOp);
+}
+
 /// `v` as a compile-time constant index, or nullopt.
 static std::optional<int64_t> constantIndexOf(Value v) {
   APInt value;
@@ -567,83 +572,83 @@ static std::optional<int64_t> constantIndexOf(Value v) {
 
 /// How far `v` moves per iteration of `forOp`: the coefficient of its induction
 /// variable, or nullopt when that is not a compile-time constant.
-///
 /// `v` qualifies when it is a sum of terms that are each either loop-invariant or a
 /// constant multiple of the induction variable. A load, `iv * iv`, a select, or a
 /// non-constant scale on the induction variable all yield nullopt.
-///
 /// Loop-invariance, not constant-ness, is the base case that matters: offsets are
 /// built from the block index and from enclosing loops' induction variables, none of
 /// which folds to a constant, but a value defined outside this loop's body cannot
 /// change between its iterations.
 static std::optional<int64_t> movementPerIteration(Value v, scf::ForOp forOp, unsigned depth = 0);
 
-static std::optional<int64_t> scaledMovement(arith::MulIOp mul, scf::ForOp forOp, unsigned depth) {
-  // Only a constant scale is usable: `iv * n` with n loop-invariant but unknown
-  // moves by an unknown amount, which must refuse.
-  if (auto c = constantIndexOf(mul.getRhs())) {
-    auto l = movementPerIteration(mul.getLhs(), forOp, depth + 1);
-    if (!l) {
-      return std::nullopt;
+static std::optional<int64_t> scaledMovement(arith::MulIOp mul, scf::ForOp forOp, unsigned depth)
+{
+    // Only a constant scale is usable: `iv * n` with n loop-invariant but unknown
+    // moves by an unknown amount, which must refuse.
+    if (auto c = constantIndexOf(mul.getRhs())) {
+        auto l = movementPerIteration(mul.getLhs(), forOp, depth + 1);
+        if (!l) {
+            return std::nullopt;
+        }
+        int64_t result;
+        if (__builtin_mul_overflow(*l, *c, &result)) {
+            return std::nullopt;
+        }
+        return result;
     }
-    int64_t result;
-    if (__builtin_mul_overflow(*l, *c, &result)) {
-      return std::nullopt;
+    if (auto c = constantIndexOf(mul.getLhs())) {
+        auto r = movementPerIteration(mul.getRhs(), forOp, depth + 1);
+        if (!r) {
+            return std::nullopt;
+        }
+        int64_t result;
+        if (__builtin_mul_overflow(*r, *c, &result)) {
+            return std::nullopt;
+        }
+        return result;
     }
-    return result;
-  }
-  if (auto c = constantIndexOf(mul.getLhs())) {
-    auto r = movementPerIteration(mul.getRhs(), forOp, depth + 1);
-    if (!r) {
-      return std::nullopt;
-    }
-    int64_t result;
-    if (__builtin_mul_overflow(*r, *c, &result)) {
-      return std::nullopt;
-    }
-    return result;
-  }
-  return std::nullopt;
+    return std::nullopt;
 }
 
-static std::optional<int64_t> movementPerIteration(Value v, scf::ForOp forOp, unsigned depth) {
-  if (!v || !forOp || depth > 8) {
+static std::optional<int64_t> movementPerIteration(Value v, scf::ForOp forOp, unsigned depth)
+{
+    if (!v || !forOp || depth > mlir::pto::kValue8) {
+        return std::nullopt;
+    }
+    if (v == forOp.getInductionVar()) {
+        return 1;
+    }
+    if (forOp.isDefinedOutsideOfLoop(v) || constantIndexOf(v)) {
+        return 0;
+    }
+    if (auto add = v.getDefiningOp<arith::AddIOp>()) {
+        auto l = movementPerIteration(add.getLhs(), forOp, depth + 1);
+        auto r = movementPerIteration(add.getRhs(), forOp, depth + 1);
+        if (!l || !r) {
+            return std::nullopt;
+        }
+        int64_t result;
+        if (__builtin_add_overflow(*l, *r, &result)) {
+            return std::nullopt;
+        }
+        return result;
+    }
+    if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
+        auto l = movementPerIteration(sub.getLhs(), forOp, depth + 1);
+        auto r = movementPerIteration(sub.getRhs(), forOp, depth + 1);
+        if (!l || !r) {
+            return std::nullopt;
+        }
+        int64_t result;
+        if (__builtin_sub_overflow(*l, *r, &result)) {
+            return std::nullopt;
+        }
+        return result;
+    }
+    if (auto mul = v.getDefiningOp<arith::MulIOp>()) {
+        return scaledMovement(mul, forOp, depth);
+    }
     return std::nullopt;
-  }
-  if (v == forOp.getInductionVar()) {
-    return 1;
-  }
-  if (forOp.isDefinedOutsideOfLoop(v) || constantIndexOf(v)) {
-    return 0;
-  }
-  if (auto add = v.getDefiningOp<arith::AddIOp>()) {
-    auto l = movementPerIteration(add.getLhs(), forOp, depth + 1);
-    auto r = movementPerIteration(add.getRhs(), forOp, depth + 1);
-    if (!l || !r) {
-      return std::nullopt;
-    }
-    int64_t result;
-    if (__builtin_add_overflow(*l, *r, &result)) {
-      return std::nullopt;
-    }
-    return result;
-  }
-  if (auto sub = v.getDefiningOp<arith::SubIOp>()) {
-    auto l = movementPerIteration(sub.getLhs(), forOp, depth + 1);
-    auto r = movementPerIteration(sub.getRhs(), forOp, depth + 1);
-    if (!l || !r) {
-      return std::nullopt;
-    }
-    int64_t result;
-    if (__builtin_sub_overflow(*l, *r, &result)) {
-      return std::nullopt;
-    }
-    return result;
-  }
-  if (auto mul = v.getDefiningOp<arith::MulIOp>()) {
-    return scaledMovement(mul, forOp, depth);
-  }
-  return std::nullopt;
 }
 
 /// The strides of the tensor view a `pto.partition_view` reads, as compile-time
@@ -667,7 +672,6 @@ static std::optional<SmallVector<int64_t>> viewStrides(Value source, unsigned ra
 
 /// Whether the base pointer the `pto.partition_view` ultimately reads is invariant
 /// across the carrying loop.
-///
 /// The disjointness proof below tracks only how the `partition_view`'s OFFSETS move
 /// per iteration, scaled by the view strides. It silently assumes the underlying
 /// `pto.make_tensor_view` base pointer is fixed. If that pointer instead moves with
@@ -739,13 +743,11 @@ static std::optional<int64_t> viewAddressWindow(ValueRange sizes, llvm::ArrayRef
 }
 
 /// Do two consecutive iterations of `view` touch disjoint memory?
-///
 /// Requires, cumulatively: a constant loop step; exactly one dimension whose offset
 /// varies with the induction variable, with a compile-time constant coefficient, and
 /// every other offset loop-invariant; constant sizes in every dimension; constant
 /// view strides; a base pointer that does not move with the loop; and the separation
 /// itself.
-///
 /// The separation is proven in ADDRESS space, not index space. Disjoint index ranges
 /// imply disjoint addresses only if the layout maps distinct index tuples to
 /// distinct addresses, which a strided view does not promise: two dimensions may
@@ -757,7 +759,6 @@ static std::optional<int64_t> viewAddressWindow(ValueRange sizes, llvm::ArrayRef
 /// address step. Strictly greater means the two windows cannot overlap whatever the
 /// layout does, and a zero stride on the varying dimension makes `shift` zero, so it
 /// refuses without needing a special case.
-///
 /// The bound is tight rather than slack: an access that walks a tensor with no gap
 /// between iterations has `shift` exactly one greater than `window`, which is the
 /// intended reading -- adjacent is disjoint.
@@ -810,10 +811,8 @@ static bool partitionViewIterationsDisjoint(pto::PartitionViewOp view, scf::ForO
 /// The carried dependence `pair` claims between `element` and its own next execution
 /// does not exist, because both sides are the same `pto.partition_view` and
 /// consecutive iterations of it touch disjoint memory.
-///
 /// Scoped to a self pair: the general case of two different accesses proven never to
 /// meet at any iteration distance needs a pairwise comparison this does not attempt.
-///
 /// The multi-address refusal below is a precondition rather than a discriminator.
 /// A `pto.partition_view` source is constrained to `TensorViewType`; more than one
 /// base address arises only from a multi-tile argument or `pto.subview`, neither of
@@ -893,72 +892,370 @@ static bool isForwardDepDroppableBySlotAffine(const BaseMemInfo *a,
          SlotRelation::kDisjoint;
 }
 
+// Drops *same-iteration* (forward) dependency pairs that the affine analysis
+// proves touch disjoint multi-buffer slots in every iteration of the loop.
+// Subviews still use a single conservative memory range on backedges, so
+// pruning their forward edges inside a loop would change event priming
+// without a slot-keyed event model; keep the existing loop behavior.
+static void dropForwardSlotDisjointDeps(
+    const CompoundInstanceElement *nowCompound,
+    const CompoundInstanceElement *frontCompound,
+    DepBaseMemInfoPairVec &depVec) {
+  const bool allowSubviewSlots = isOutsideLoops(nowCompound->elementOp) &&
+                                 isOutsideLoops(frontCompound->elementOp);
+  auto isDroppable = [allowSubviewSlots](
+                         const std::pair<const BaseMemInfo *, const BaseMemInfo *>
+                             &pair) {
+    return isForwardDepDroppableBySlotAffine(pair.first, pair.second,
+                                             allowSubviewSlots);
+  };
+  depVec.erase(std::remove_if(depVec.begin(), depVec.end(), isDroppable),
+               depVec.end());
+}
+
+// Drops carried dependency pairs whose two iterations provably touch disjoint
+// memory. This case only arrives on the back-edge pass, which the forward drop
+// deliberately does not look at.
+static void dropCarriedDisjointDeps(
+    const SyncIRs &syncIR, const CompoundInstanceElement *nowCompound,
+    const CompoundInstanceElement *frontCompound,
+    DepBaseMemInfoPairVec &depVec,
+    const std::optional<unsigned> &forEndIndex) {
+  scf::ForOp carryingFor = carryingForOf(syncIR, forEndIndex);
+  // InsertBackForSync first scans the copied slice with forEndIndex set, but
+  // those pairs are still in the same iteration. Only its second scan uses an
+  // original syncIR_ consumer to compare different iterations.
+  const bool isCarriedTraversal =
+      syncIR[nowCompound->GetIndex()].get() == nowCompound;
+  auto isDroppableCarried =
+      [&isCarriedTraversal, &carryingFor, &nowCompound,
+       &frontCompound](const std::pair<const BaseMemInfo *, const BaseMemInfo *> &pair) {
+        // Unlike the self-only GM proof, disjoint UB rows may be accessed by
+        // different operations, including mutually exclusive branch writers.
+        // The row proof excludes reuse at every positive iteration distance.
+        if (isCarriedTraversal && pair.first && pair.second &&
+            areSubviewIterationsDisjoint(pair.first->baseBuffer,
+                                         pair.second->baseBuffer,
+                                         carryingFor)) {
+          return true;
+        }
+        return isCarriedSelfDepAffineDisjoint(nowCompound, frontCompound, pair,
+                                              carryingFor);
+      };
+  depVec.erase(std::remove_if(depVec.begin(), depVec.end(), isDroppableCarried),
+               depVec.end());
+}
+
+void InsertSyncAnalysis::DropUFOrderedSelfDeps(
+    const CompoundInstanceElement *compound, DepBaseMemInfoPairVec &depVec) const
+{
+    const bool orderedByUF = ufOrderedCompounds_.count(compound->GetIndex()) != 0;
+    if (!orderedByUF) {
+        return;
+    }
+    // UF orders ACC reuse; preserve scratch and bias dependencies.
+    depVec.erase(std::remove_if(depVec.begin(), depVec.end(), [&](const auto &dependency) {
+        if (!dependency.first || !dependency.second) {
+            return false;
+        }
+        if (dependency.first->scope == AddressSpace::ACC && dependency.second->scope == AddressSpace::ACC) {
+            return true;
+        }
+        // Consecutive drains on FIX issue their GM writes in order. Do not
+        // confuse that WAW with a scratch read or a bias input dependency.
+        return compound->ufInfo.role == UFRole::AccStore &&
+               dependency.first == dependency.second && dependency.first->scope == AddressSpace::GM &&
+               llvm::is_contained(compound->defVec, dependency.first) &&
+               !llvm::is_contained(compound->useVec, dependency.first);
+    }), depVec.end());
+}
+
 void InsertSyncAnalysis::MemAnalyze(
     CompoundInstanceElement *nowCompound, CompoundInstanceElement *frontCompound,
     SyncRecordList &syncRecordList,
-    const std::optional<unsigned> &forEndIndex) {
-  if (isAlreadySync(nowCompound, frontCompound, syncRecordList, 0)) {
-    return;
-  }
-
-  DepBaseMemInfoPairVec depVec;
-  if (!IsMemInfoHasDependency(nowCompound, frontCompound, depVec)) {
-    return;
-  }
-
-  // Same-iter (forward) deps: drop pairs that the affine analysis proves
-  // touch disjoint slots in every iteration of the multi-buffer loop.
-  // THIS drop never looks at back-edge deps: a rotating slot set still needs
-  // per-slot syncing through the dyn-event-id pipeline, so a slot-disjointness
-  // argument does not transfer to the back edge.
-  if (!forEndIndex.has_value()) {
-    // Subviews still use a single conservative memory range on backedges.
-    // Pruning their forward edges inside a loop would change event priming
-    // without a slot-keyed event model. Keep the existing loop behavior.
-    bool allowSubviewSlots = isOutsideLoops(nowCompound->elementOp) &&
-                             isOutsideLoops(frontCompound->elementOp);
-    auto isDroppable = [allowSubviewSlots](const std::pair<const BaseMemInfo *,
-                                          const BaseMemInfo *> &pair) {
-      return isForwardDepDroppableBySlotAffine(pair.first, pair.second,
-                                               allowSubviewSlots);
-    };
-    depVec.erase(std::remove_if(depVec.begin(), depVec.end(), isDroppable),
-                 depVec.end());
-    if (depVec.empty()) {
-      return;
-    }
-  }
-
-  // Carried deps whose two iterations provably touch disjoint memory. Kept separate
-  // from the forward drop above because this case only arrives on the back-edge pass,
-  // which the forward drop deliberately does not look at.
-  if (forEndIndex.has_value()) {
-    scf::ForOp carryingFor = carryingForOf(syncIR_, forEndIndex);
-    auto isDroppableCarried = [&](const std::pair<const BaseMemInfo *, const BaseMemInfo *> &pair) {
-      return isCarriedSelfDepAffineDisjoint(nowCompound, frontCompound, pair, carryingFor);
-    };
-    depVec.erase(std::remove_if(depVec.begin(), depVec.end(), isDroppableCarried), depVec.end());
-    if (depVec.empty()) {
-      return;
-    }
-  }
-
-  if (CanPrunePipeVBarrier(nowCompound, frontCompound, depVec, forEndIndex)) {
-    return;
-  }
-
-  if (forEndIndex.has_value()) {
-    int eventIdNum = GetEventIdNum(depVec);
-    for (int i = 1; i < eventIdNum; i++) {
-      if (isAlreadySync(nowCompound, frontCompound, syncRecordList,
-                        static_cast<unsigned>(i))) {
+    const std::optional<unsigned> &forEndIndex)
+{
+    if (isAlreadySync(nowCompound, frontCompound, syncRecordList, 0)) {
         return;
+    }
+
+    DepBaseMemInfoPairVec depVec;
+    if (!IsMemInfoHasDependency(nowCompound, frontCompound, depVec)) {
+        return;
+    }
+
+    if (nowCompound == frontCompound) {
+        DropUFOrderedSelfDeps(nowCompound, depVec);
+        if (depVec.empty()) {
+            return;
+        }
+    }
+
+    // Same-iter (forward) deps: drop pairs that the affine analysis proves
+    // touch disjoint slots in every iteration of the multi-buffer loop.
+    // THIS drop never looks at back-edge deps: a rotating slot set still needs
+    // per-slot syncing through the dyn-event-id pipeline, so a slot-disjointness
+    // argument does not transfer to the back edge.
+    if (!forEndIndex.has_value()) {
+        dropForwardSlotDisjointDeps(nowCompound, frontCompound, depVec);
+        if (depVec.empty()) {
+            return;
+        }
+    }
+
+    // Carried deps whose two iterations provably touch disjoint memory. Kept separate
+    // from the forward drop above because this case only arrives on the back-edge pass,
+    // which the forward drop deliberately does not look at.
+    if (forEndIndex.has_value()) {
+        dropCarriedDisjointDeps(syncIR_, nowCompound, frontCompound, depVec,
+                                forEndIndex);
+        if (depVec.empty()) {
+            return;
+        }
+    }
+
+    // A UF phase covers only the ACC portion of a dependency. Keep any other
+    // dependency pair in the group so a matmul with additional scratch/bias
+    // accesses still receives the required event synchronization.
+    DropUFCoveredDeps(nowCompound, frontCompound, depVec, forEndIndex);
+    if (depVec.empty()) {
+        // Record the hand-off before returning. Without this record the next
+        // traversal believes the pair was never synchronized and falls back to a
+        // same-pipe barrier every iteration (issue #1694, phase A3).
+        MarkUFCovered(nowCompound, frontCompound, syncRecordList);
+        return;
+    }
+
+    if (CanPrunePipeVBarrier(nowCompound, frontCompound, depVec, forEndIndex)) {
+        return;
+    }
+
+    // InsertBackForSync reuses the request event ids; stop once any of them is
+    // already recorded for this pair.
+    const bool alreadySynced =
+        forEndIndex.has_value() &&
+        IsAlreadySyncedForAnyEventId(nowCompound, frontCompound, depVec,
+                                     syncRecordList);
+    if (alreadySynced) {
+        return;
+    }
+
+    InsertSyncOperation(nowCompound, frontCompound, depVec, forEndIndex);
+    UpdateSyncRecordInfo(frontCompound, syncRecordList);
+}
+
+// Establish membership from canonical SyncIR before inserting any events.
+// Self comparisons therefore do not depend on which UF pair was visited first.
+void InsertSyncAnalysis::InitializeUFOrderedCompounds() {
+  ufOrderedCompounds_.clear();
+  SmallVector<CompoundInstanceElement *> endpoints;
+  for (const auto &element : syncIR_) {
+    auto *compound = dyn_cast<CompoundInstanceElement>(element.get());
+    if (compound && compound->ufInfo.role != UFRole::None) {
+      endpoints.push_back(compound);
+    }
+  }
+  for (auto *front : endpoints) {
+    for (auto *now : endpoints) {
+      if (front == now || front->ufInfo.role == now->ufInfo.role) {
+        continue;
+      }
+      std::optional<unsigned> loopEnd;
+      const bool wrapsLoop = front->GetIndex() > now->GetIndex();
+      if (wrapsLoop) {
+        loopEnd = ufTokenModel_->enclosingLoopEnd(now->GetIndex());
+        if (!loopEnd) {
+          continue;
+        }
+      }
+      DepBaseMemInfoPairVec dependencies;
+      IsMemInfoHasDependency(now, front, dependencies);
+      if (llvm::any_of(dependencies, [&](const auto &dependency) {
+            return IsUFCoveredDependency(now, front, dependency, loopEnd);
+          })) {
+        ufOrderedCompounds_.insert(front->GetIndex());
+        ufOrderedCompounds_.insert(now->GetIndex());
       }
     }
   }
+}
 
-  InsertSyncOperation(nowCompound, frontCompound, depVec, forEndIndex);
-  UpdateSyncRecordInfo(frontCompound, syncRecordList);
+void InsertSyncAnalysis::DropUFCoveredDeps(
+    CompoundInstanceElement *nowCompound,
+    CompoundInstanceElement *frontCompound,
+    DepBaseMemInfoPairVec &depVec,
+    const std::optional<unsigned> &forEndIndex) const {
+    depVec.erase(
+        std::remove_if(depVec.begin(), depVec.end(), [&](const auto &dependency) {
+          return IsUFCoveredDependency(nowCompound, frontCompound, dependency,
+                                       forEndIndex);
+        }),
+        depVec.end());
+}
+
+void InsertSyncAnalysis::MarkUFCovered(
+    const CompoundInstanceElement *nowCompound,
+    const CompoundInstanceElement *frontCompound,
+    SyncRecordList &syncRecordList) const {
+    const PipelineType frontPipe = frontCompound->kPipeValue;
+    if (isValidPipeIndex(frontPipe)) {
+      for (SyncRecord &record : syncRecordList) {
+        record.alreadySyncByUF[static_cast<unsigned>(frontPipe)] = true;
+      }
+    }
+    if (isInsertSyncDebugEnabled(InsertSyncDebugLevel::Trace)) {
+      llvm::errs() << "[UF] covered " << frontCompound->opName.getStringRef()
+                   << " -> " << nowCompound->opName.getStringRef() << " (pipe "
+                   << static_cast<unsigned>(frontPipe) << ")\n";
+    }
+}
+
+bool InsertSyncAnalysis::IsAlreadySyncedForAnyEventId(
+    CompoundInstanceElement *nowCompound,
+    CompoundInstanceElement *frontCompound,
+    const DepBaseMemInfoPairVec &depVec,
+    SyncRecordList &syncRecordList) const {
+    const int eventIdNum = GetEventIdNum(depVec);
+    for (int i = 1; i < eventIdNum; i++) {
+        if (isAlreadySync(nowCompound, frontCompound, syncRecordList,
+                          static_cast<unsigned>(i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool hasUFAccAccess(const CompoundInstanceElement *compound,
+                           const BaseMemInfo *access) {
+  return compound && access &&
+         llvm::is_contained(compound->ufInfo.accAccesses, access);
+}
+
+static bool sameUFAccRegion(const CompoundInstanceElement *nowCompound,
+                            const CompoundInstanceElement *frontCompound,
+                            const BaseMemInfo *nowAccess,
+                            const BaseMemInfo *frontAccess) {
+  if (!nowAccess || !frontAccess ||
+      nowAccess->scope != pto::AddressSpace::ACC ||
+      frontAccess->scope != pto::AddressSpace::ACC ||
+      nowAccess->aliasesUnknownRange || frontAccess->aliasesUnknownRange ||
+      nowAccess->rootBuffer != frontAccess->rootBuffer ||
+      nowAccess->baseAddresses.empty() || frontAccess->baseAddresses.empty() ||
+      nowAccess->allocateSize == 0 || frontAccess->allocateSize == 0 ||
+      !hasUFAccAccess(nowCompound, nowAccess) ||
+      !hasUFAccAccess(frontCompound, frontAccess)) {
+    return false;
+  }
+
+  // The dependency was already established by MemAlias. Requiring the exact
+  // root, a bounded range, and the same access records prevents UF from
+  // masking an imprecise or cross-allocation alias.
+  return true;
+}
+
+// A Final-phase matmul produces the accumulator that a subsequent ACC store
+// writes out: the unit flag orders exactly this PIPE_M -> PIPE_FIX hand-off.
+// Only the ops in the hand-off-eligible set may be removed here; newly visible
+// phased ops still block the token proof but are not optimized yet.
+static bool isUFMatmulToAccStore(const CompoundInstanceElement *matmul,
+                                 const CompoundInstanceElement *store) {
+  return matmul && store &&
+         matmul->kPipeValue == PipelineType::PIPE_M &&
+         store->kPipeValue == PipelineType::PIPE_FIX &&
+         matmul->ufInfo.role == UFRole::MatmulProducer &&
+         store->ufInfo.role == UFRole::AccStore &&
+         matmul->ufInfo.handoffEligible && store->ufInfo.handoffEligible &&
+         matmul->ufInfo.accPhase &&
+         *matmul->ufInfo.accPhase == pto::AccPhase::Final &&
+         store->ufInfo.stPhase &&
+         *store->ufInfo.stPhase != pto::STPhase::Unspecified;
+}
+
+// The symmetric hand-off: a Final-phase ACC store publishes the accumulator
+// that the following matmul consumes.
+static bool isUFAccStoreToMatmul(const CompoundInstanceElement *store,
+                                 const CompoundInstanceElement *matmul) {
+  return store && matmul &&
+         store->kPipeValue == PipelineType::PIPE_FIX &&
+         matmul->kPipeValue == PipelineType::PIPE_M &&
+         store->ufInfo.role == UFRole::AccStore &&
+         matmul->ufInfo.role == UFRole::MatmulProducer &&
+         store->ufInfo.handoffEligible && matmul->ufInfo.handoffEligible &&
+         store->ufInfo.stPhase &&
+         *store->ufInfo.stPhase == pto::STPhase::Final &&
+         matmul->ufInfo.accPhase &&
+         *matmul->ufInfo.accPhase != pto::AccPhase::Unspecified;
+}
+
+// The A5 unit flag is one producer/consumer token per core, not a per-tile
+// state: a MAD with a Final accumulate phase publishes it (check_and_set) and a
+// fixpipe with a Final store phase consumes and clears it (check_and_clear).
+// The phases are only 2-bit control fields on those instructions, so a pairwise
+// role/phase match proves that both ends speak the protocol, not that
+// `frontCompound` is the publication `nowCompound` observes. Two Final matmuls
+// publish the same token, and a store that follows both can pass its check on
+// the first publication while the second producer is still writing.
+// The structural proof lives in UFTokenModel: it bounds both the backward and
+// forward walks to the region the pair actually shares, and wraps the backward
+// walk around a loop body instead of walking out of the loop.
+// No architecture gate is needed here. PTOAS only accepts a2/a3/a5, and
+// pto-isa forwards the phase to the hardware on both the a2a3 and a5 backends
+// (a2a3/TMatmul.hpp and a5/TMatmul.hpp both pass static_cast<uint8_t>(Phase)
+// to mad). Targets that accept a phase but silently drop it (kirin9050, a6)
+// are not supported by PTOAS and must not reach this path.
+
+bool InsertSyncAnalysis::IsUFCoveredDependency(
+    const CompoundInstanceElement *nowCompound,
+    const CompoundInstanceElement *frontCompound,
+    const std::pair<const BaseMemInfo *, const BaseMemInfo *> &dependency,
+    const std::optional<unsigned> &forEndIndex) const {
+  if (!nowCompound || !frontCompound) {
+    return false;
+  }
+  const bool eligibleBoundary = frontCompound->ufInfo.handoffEligible &&
+      nowCompound->ufInfo.handoffEligible;
+  if (eligibleBoundary && ufTokenModel_ && !forEndIndex &&
+      ufTokenModel_->isPipelineBoundaryOrdered(frontCompound->GetIndex(), nowCompound->GetIndex())) {
+    return sameUFAccRegion(nowCompound, frontCompound, dependency.first, dependency.second);
+  }
+  if (nowCompound->kPipeValue == frontCompound->kPipeValue) {
+    return false;
+  }
+  const bool matmulThenStore =
+      isUFMatmulToAccStore(frontCompound, nowCompound);
+  const bool storeThenMatmul =
+      isUFAccStoreToMatmul(frontCompound, nowCompound);
+  if (!matmulThenStore && !storeThenMatmul) {
+    return false;
+  }
+
+  // InsertBackForSync runs two scans with forEndIndex set: the copied slice is
+  // still a same-iteration body, while only the original consumer represents
+  // the loop-carried pairing. Distinguishing them keeps the same-iteration
+  // proof (A phase) working inside loops without letting the copied slice pay
+  // the loop-body balance requirement.
+  const bool nowIsOriginal =
+      nowCompound->GetIndex() < syncIR_.size() &&
+      syncIR_[nowCompound->GetIndex()].get() == nowCompound;
+  const bool backEdge = forEndIndex.has_value() && nowIsOriginal;
+  // A publish-first body carries WAR; a consume-first body carries RAW.
+  // The circular token span decides coverage in either direction.
+  // The loop-carried proof is defined for both `scf.for` and `scf.while`; the
+  // token model checks the while body's before/after summaries and the exit
+  // state. An unsupported loop kind keeps the explicit event.
+  if (backEdge && !isUFSupportedCarryingLoop(syncIR_, forEndIndex)) {
+    return false;
+  }
+  if (!ufTokenModel_ || !ufTokenModel_->isBuilt()) {
+    return false;
+  }
+  if (!ufTokenModel_->isHandoffAdjacent(frontCompound->GetIndex(),
+                                        nowCompound->GetIndex(), backEdge,
+                                        forEndIndex.value_or(0))) {
+    return false;
+  }
+  return sameUFAccRegion(nowCompound, frontCompound, dependency.first,
+                         dependency.second);
 }
 
 
@@ -1073,7 +1370,7 @@ void InsertSyncAnalysis::InsertPipeBarrierSync(
   PipelineType barrierPipe = frontCompound->kPipeValue;
   if (barrierPipe == PipelineType::PIPE_V &&
       isTargetArchA5(func_) &&
-      overwritesColumnBroadcastInput(nowCompound, frontCompound, memAnalyzer_)) {
+      sync_detail::overwritesColumnBroadcastInput(nowCompound, frontCompound, memAnalyzer_)) {
     // A5 broadcasts reread the column vector for every output row. Reusing
     // that storage through a differently shaped tile can overwrite later
     // reads even when the elementwise output dependency is ordered. PIPE_V
@@ -1226,8 +1523,16 @@ bool InsertSyncAnalysis::isAlreadySync(
   if (!isValidPipeIndex(frontPipe)) {
     return false;
   }
-  return syncRecordList[recordListIndex]
-      .alreadySync[static_cast<unsigned>(frontPipe)];
+  if (syncRecordList[recordListIndex]
+          .alreadySync[static_cast<unsigned>(frontPipe)]) {
+    return true;
+  }
+  // Unit-flag coverage is consulted only for the top-level "is this front
+  // already ordered" question. Event-id reuse (recordListIndex >= 1) must not
+  // treat a hardware handshake as an allocated event.
+  return recordListIndex == 0 &&
+         syncRecordList[recordListIndex]
+             .alreadySyncByUF[static_cast<unsigned>(frontPipe)];
 }
 
 void InsertSyncAnalysis::UpdateAlreadySync(const SyncOps &syncVector,
@@ -1299,7 +1604,7 @@ void InsertSyncAnalysis::UpdateSyncRecord(const SyncOperation *sync,
 
 void InsertSyncAnalysis::UpdateSyncRecordInfo(
     const CompoundInstanceElement *frontCompound,
-    SyncRecordList &syncRecordList) {
+    SyncRecordList &syncRecordList) const {
   (void)frontCompound;
   assert(!syncOperations_.empty());
   auto &syncPair = syncOperations_.back();

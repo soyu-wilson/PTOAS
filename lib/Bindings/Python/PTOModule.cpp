@@ -24,7 +24,7 @@
 #include "mlir-c/BuiltinTypes.h"
 #include "mlir-c/IR.h"
 #include "mlir-c/Support.h"
-#include "pto-c/Dialect/PTO.h"
+#include "pto-c/Dialect/PTOCAPI.h"
 #include "pto-c/Dialect/PTOEnums.h"
 #include "PTO/Support/CodeConstants.h"
 #include "pybind11/stl.h"
@@ -139,6 +139,34 @@ static void populatePTODialectSubmodule(const pybind11::module &m) {
   (void)m;
 }
 
+static void registerPTOTransferL2HintEnums(py::module_ &m) {
+    py::enum_<MlirPTOLoadL2Hint>(m, "LoadL2Hint")
+        .value("NormalFirstVictim", MlirPTOLoadL2Hint::NormalFirstVictim)
+        .value("NormalLastVictim", MlirPTOLoadL2Hint::NormalLastVictim)
+        .value("NormalPersistent", MlirPTOLoadL2Hint::NormalPersistent)
+        .value("NotAllocKeep", MlirPTOLoadL2Hint::NotAllocKeep)
+        .value("NotAllocClean", MlirPTOLoadL2Hint::NotAllocClean)
+        .value("NotAllocDrop", MlirPTOLoadL2Hint::NotAllocDrop);
+
+    py::enum_<MlirPTOStoreL2Hint>(m, "StoreL2Hint")
+        .value("NormalFirstVictim", MlirPTOStoreL2Hint::NormalFirstVictim)
+        .value("NormalLastVictim", MlirPTOStoreL2Hint::NormalLastVictim)
+        .value("NormalPersistent", MlirPTOStoreL2Hint::NormalPersistent)
+        .value("NotAllocClean", MlirPTOStoreL2Hint::NotAllocClean);
+}
+
+static void registerPTOUrmaEnums(py::module_& m)
+{
+    py::enum_<MlirPTOUrmaCqePolicy>(m, "UrmaCqePolicy")
+        .value("NoCqe", MlirPTOUrmaCqePolicy::NoCqe)
+        .value("OneCqe", MlirPTOUrmaCqePolicy::OneCqe)
+        .value("Final", MlirPTOUrmaCqePolicy::Final);
+    py::enum_<MlirPTOAsyncSubmitMode>(m, "AsyncSubmitMode")
+        .value("Immediate", MlirPTOAsyncSubmitMode::Immediate)
+        .value("Defer", MlirPTOAsyncSubmitMode::Defer)
+        .value("DeferAndSubmit", MlirPTOAsyncSubmitMode::DeferAndSubmit);
+}
+
 static void registerPTOEnums1(py::module_& m)
 {
     // [保留 HEAD]: AddressSpace 枚举定义
@@ -161,6 +189,8 @@ static void registerPTOEnums1(py::module_& m)
     py::enum_<MlirPTOLoadCachePolicy>(m, "LoadCachePolicy")
         .value("Default", MlirPTOLoadCachePolicy::Default)
         .value("L2Bypass", MlirPTOLoadCachePolicy::L2Bypass);
+    registerPTOUrmaEnums(m);
+    registerPTOTransferL2HintEnums(m);
     py::enum_<MlirPTOBLayout>(m, "BLayout")
         .value("RowMajor", MlirPTOBLayout::RowMajor)
         .value("ColMajor", MlirPTOBLayout::ColMajor);
@@ -203,8 +233,12 @@ static void registerPTOEnums1b(py::module_& m)
 
 static void registerPTOEnums2(py::module_ &m) {
     py::enum_<MlirPTODivPrecision>(m, "DivPrecision")
-    .value("Default", MlirPTODivPrecision::Default)
-    .value("HighPrecision", MlirPTODivPrecision::HighPrecision);
+    .value("Intrinsic", MlirPTODivPrecision::Intrinsic)
+    .value("DiffCompensation", MlirPTODivPrecision::DiffCompensation)
+    .value("Precision1UlpFtzTrue", MlirPTODivPrecision::Precision1UlpFtzTrue)
+    .value("Precision0UlpFtzTrue", MlirPTODivPrecision::Precision0UlpFtzTrue)
+    .value("Precision0UlpFtzFalse", MlirPTODivPrecision::Precision0UlpFtzFalse)
+    .value("Precision1UlpFtzFalse", MlirPTODivPrecision::Precision1UlpFtzFalse);
 
     py::enum_<MlirPTOExpPrecision>(m, "ExpPrecision")
     .value("Default", MlirPTOExpPrecision::Default)
@@ -237,7 +271,6 @@ static void registerPTOEnums2(py::module_ &m) {
     py::enum_<MlirPTOSaturationMode>(m, "SaturationMode")
     .value("ON", MlirPTOSaturationMode::ON)
     .value("OFF", MlirPTOSaturationMode::OFF);
-
 
     py::enum_<MlirPTOCmpMode>(m, "CmpMode")
       .value("EQ", MlirPTOCmpMode_EQ)
@@ -273,8 +306,11 @@ static void registerPTOEnums3(py::module_ &m) {
       .value("NZ", MlirPTOLayout::NZ)
       .value("MX_A_ZZ", MlirPTOLayout::MX_A_ZZ)
       .value("MX_B_NN", MlirPTOLayout::MX_B_NN)
+      .value("MX_A_ND", MlirPTOLayout::MX_A_ND)
+      .value("MX_A_DN", MlirPTOLayout::MX_A_DN)
+      .value("MX_B_ND", MlirPTOLayout::MX_B_ND)
+      .value("MX_B_DN", MlirPTOLayout::MX_B_DN)
       .export_values();
-
 
     py::enum_<MlirPTOAccToVecMode>(m, "AccToVecMode")
       .value("SingleModeVec0", MlirPTOAccToVecMode::SingleModeVec0)
@@ -584,10 +620,22 @@ static void registerPTOValueAttrs1(py::module_ &m) {
 }
 
 static void registerPTOValueAttrs2(py::module_ &m) {
+    bindPTOEnumAttr(m, "LoadL2HintAttr", "LoadL2Hint",
+                    mlirPTOAttrIsALoadL2HintAttr,
+                    mlirPTOLoadL2HintAttrGet, mlirPTOLoadL2HintAttrGetValue);
+    bindPTOEnumAttr(m, "StoreL2HintAttr", "StoreL2Hint",
+                    mlirPTOAttrIsAStoreL2HintAttr,
+                    mlirPTOStoreL2HintAttrGet, mlirPTOStoreL2HintAttrGetValue);
     bindPTOEnumAttr(m, "LoadCachePolicyAttr", "LoadCachePolicy",
                     mlirPTOAttrIsALoadCachePolicyAttr,
                     mlirPTOLoadCachePolicyAttrGet,
                     mlirPTOLoadCachePolicyAttrGetValue);
+    bindPTOEnumAttr(m, "UrmaCqePolicyAttr", "UrmaCqePolicy",
+                    mlirPTOAttrIsAUrmaCqePolicyAttr,
+                    mlirPTOUrmaCqePolicyAttrGet, mlirPTOUrmaCqePolicyAttrGetValue);
+    bindPTOEnumAttr(m, "AsyncSubmitModeAttr", "AsyncSubmitMode",
+                    mlirPTOAttrIsAAsyncSubmitModeAttr,
+                    mlirPTOAsyncSubmitModeAttrGet, mlirPTOAsyncSubmitModeAttrGetValue);
 
     mlir_attribute_subclass(
         m, "RoundModeAttr",
@@ -1262,7 +1310,10 @@ static void registerPTOTypes5(py::module_ &m) {
                 }
                 return fields;
             });
+}
 
+static void registerPTOAsyncSessionType(py::module_& m)
+{
     mlir_type_subclass(
         m, "AsyncSessionType",
         [](MlirType type) -> bool { return mlirPTOTypeIsAAsyncSessionType(type); })
@@ -1271,6 +1322,12 @@ static void registerPTOTypes5(py::module_ &m) {
             [](py::object cls, MlirContext context) -> py::object {
                 MlirType t = mlirPTOAsyncSessionTypeGet(context);
                 return cls.attr("__call__")(t);
+            },
+            py::arg("cls"), py::arg("context") = py::none())
+        .def_classmethod(
+            "get_urma",
+            [](py::object cls, MlirContext context) {
+                return cls.attr("__call__")(mlirPTOAsyncSessionTypeGetUrma(context));
             },
             py::arg("cls"), py::arg("context") = py::none());
 }
@@ -1283,6 +1340,12 @@ static void registerPTOTypes6(py::module_& m)
             [](py::object cls, MlirContext context) -> py::object {
                 MlirType t = mlirPTOAsyncEventTypeGet(context);
                 return cls.attr("__call__")(t);
+            },
+            py::arg("cls"), py::arg("context") = py::none())
+        .def_classmethod(
+            "get_urma",
+            [](py::object cls, MlirContext context) {
+                return cls.attr("__call__")(mlirPTOAsyncEventTypeGetUrma(context));
             },
             py::arg("cls"), py::arg("context") = py::none());
 
@@ -1894,6 +1957,7 @@ void mlir::pto::python::populatePTODialectBindings(pybind11::module_& m)
     registerPTOTypes4(m);
     registerPTOTypes4b(m);
     registerPTOTypes5(m);
+    registerPTOAsyncSessionType(m);
     registerPTOTypes6(m);
     registerPTOTypes6b(m);
     registerPTOTypes6c(m);

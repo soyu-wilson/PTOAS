@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 
 #include "VPTOCANN900LLVMEmitterInternal.h"
+#include "VPTOCANN900LLVMEmitterTemplates.h"
 
 namespace mlir::pto::detail {
 
@@ -15,13 +16,15 @@ static bool isC220Target(StringRef march) {
 }
 
 void populateVPTOOpLoweringPatterns(VPTOTypeConverter &typeConverter, RewritePatternSet &patterns,
-                                    LoweringState &state, StringRef march) {
-  populateVPTOArithmeticPatterns(typeConverter, patterns, state);
-  populateVPTOVectorMemoryPatterns(typeConverter, patterns, state);
-  populateVPTOScalarPatterns(typeConverter, patterns, state);
-  if (isC220Target(march)) {
-    ubuf::populateVPTOUbufPatterns(typeConverter, patterns, state, march.str());
-  }
+                                    LoweringState &state, StringRef march)
+{
+    populateLowerUnspecifiedValueOpPattern(typeConverter, patterns);
+    populateVPTOArithmeticPatterns(typeConverter, patterns, state);
+    populateVPTOVectorMemoryPatterns(typeConverter, patterns, state);
+    populateVPTOScalarPatterns(typeConverter, patterns, state);
+    if (isC220Target(march)) {
+        ubuf::populateVPTOUbufPatterns(typeConverter, patterns, state, march.str());
+    }
 }
 
 void markIllegalVPTOSyncOps(ConversionTarget &target) {
@@ -56,7 +59,8 @@ void markIllegalVPTOConfigOps(ConversionTarget &target) {
                       pto::SetLoop1StrideOutToL1Op, pto::SetLoopSizeOutToL1Op, pto::SetMte2NzParaOp,
                       pto::SetPadValOutToL1Op, pto::SetReluAlphaOp, pto::SetFixClipReluOp, pto::SetFpcOp,
                       pto::SetStoreAtomicCfgOp, pto::SetAtomicS32Op, pto::SetAtomicS8Op, pto::SetCtrlOp,
-                      pto::StoreVfSimtInfoOp, pto::SetMovPadValOp, pto::SetQuantPreOp>();
+                      pto::StoreVfSimtInfoOp, pto::SetMovPadValOp, pto::SetQuantPreOp,
+                      pto::SetL3dFmatrixOp, pto::SetPaddingOp, pto::SetL3dRptOp>();
   target.addIllegalOp<pto::Sbitset0Op, pto::Sbitset1Op>();
 }
 
@@ -90,7 +94,7 @@ void markIllegalVPTOArithmeticAndCopyOps(ConversionTarget &target) {
       pto::LoadCbufToCbMxOp, pto::CopyMatrixCcToGmOp, pto::CopyMatrixCcToCbufOp, pto::CopyMatrixCcToUbOp,
       pto::CopyCbufToBtOp, pto::CopyCbufToFbufOp, pto::CopyGmToCbufMultiNd2NzOp, pto::CopyGmToCbufMultiDn2NzOp,
       pto::MadOp, pto::MadAccOp, pto::MadBiasOp, pto::MadMxOp, pto::MadMxAccOp, pto::MadMxBiasOp, pto::MadRawOp,
-      pto::MadBiasRawOp, pto::MadMxRawOp, pto::MadMxBiasRawOp>();
+      pto::MadBiasRawOp, pto::MadMxRawOp, pto::MadMxBiasRawOp, pto::LoadL1L0a3dOp>();
 }
 
 void configureVPTOOpLoweringTarget(ConversionTarget &target, StringRef march) {
@@ -98,6 +102,7 @@ void configureVPTOOpLoweringTarget(ConversionTarget &target, StringRef march) {
   target.addLegalDialect<arith::ArithDialect, cf::ControlFlowDialect, LLVM::LLVMDialect, func::FuncDialect,
                          scf::SCFDialect>();
   target.addLegalOp<UnrealizedConversionCastOp>();
+  target.addIllegalOp<pto::PTOUnspecifiedValueOp>();
   markIllegalVPTOSyncOps(target);
   markIllegalVPTOSimtOps(target);
   markIllegalVPTOConfigOps(target);
@@ -546,6 +551,21 @@ void applySimtEntryCallingConvention(llvm::Module &llvmModule,
   }
 }
 
+/// Lane collectives read the warp's implicit active-lane mask, so their result
+/// depends on the lanes that execute the call. The MLIR side of that contract is
+/// the active-mask read declared on the VPTO ops (issue 1740); this is the LLVM
+/// side: a "convergent" declaration is where LLVM and NVVM put that fact, so
+/// passes that respect the attribute (GVN, SimplifyCFG, speculation) keep the
+/// calls in their divergent region. The callee family list lives next to the
+/// builders that create the names, in VPTOCANN900LLVMEmitterTemplates.h.
+static void markSIMTConvergentDeclsConvergent(ModuleOp deviceModule) {
+  deviceModule.walk([&](LLVM::LLVMFuncOp func) {
+    if (func.isExternal() && isSIMTConvergentCallee(func.getSymName())) {
+      func.setConvergent(true);
+    }
+  });
+}
+
 FailureOr<EmittedLLVMModule> emitDeviceLLVMModule(ModuleOp deviceModule, StringRef kernelKind,
                                                   const VPTOEmissionOptions &options,
                                                   const llvm::StringSet<llvm::BumpPtrAllocator> &simtEntryNames,
@@ -556,6 +576,7 @@ FailureOr<EmittedLLVMModule> emitDeviceLLVMModule(ModuleOp deviceModule, StringR
   if (failed(applyQueriedTargetAttrs(deviceModule, options, diagOS))) {
     return failure();
   }
+  markSIMTConvergentDeclsConvergent(deviceModule);
 
   auto llvmContext = std::make_unique<llvm::LLVMContext>();
   registerBuiltinDialectTranslation(*deviceModule.getContext());

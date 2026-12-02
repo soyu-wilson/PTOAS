@@ -9,6 +9,7 @@
 #ifndef PTO_TRANSFORMS_VECSCOPEMEMBAR_VECSCOPEMEMBARANALYSIS_H
 #define PTO_TRANSFORMS_VECSCOPEMEMBAR_VECSCOPEMEMBARANALYSIS_H
 
+#include "PTO/Support/CodeConstants.h"
 #include "PTO/IR/PTO.h"
 #include "PTO/Transforms/VecScopeMemBar/VecScopeMemBarIR.h"
 #include "PTO/Transforms/VecScopeMemBar/VecScopeMemoryFootprint.h"
@@ -40,6 +41,7 @@ enum class DependenceReason {
     PresburgerRelationNonEmpty,
     UnknownRoot,
     DynamicUnmodelledExpression,
+    DynamicLoopBounds,
     UnsupportedAccessShape,
 };
 
@@ -61,19 +63,23 @@ struct MemoryHazard {
     IterationDistance distance;
 };
 
+// A dependence the analysis could not disprove. Each entry is materialized as
+// a conservative MemoryHazard at the recorded scope.
 struct UnknownDependence {
     unsigned producer = 0;
     unsigned consumer = 0;
     MemBarKind kind = MemBarKind::VV_ALL;
     DependenceReason reason = DependenceReason::UnsupportedAccessShape;
+    VecScopeHazardScope scope = VecScopeHazardScope::SameIteration;
+    std::optional<unsigned> carryingLoop;
 };
 
 struct ExistingBarrier {
     Operation* op = nullptr;
     MemBarKind kind = MemBarKind::VV_ALL;
-    SmallVector<unsigned, 2> schedulePath;
-    SmallVector<unsigned, 2> enclosingLoops;
-    enum Phase { SameIteration, LoopLatch } phase = SameIteration;
+    SmallVector<unsigned, mlir::pto::kValue2> schedulePath;
+    SmallVector<unsigned, mlir::pto::kValue2> enclosingLoops;
+    enum class Phase { SameIteration, LoopLatch } phase = Phase::SameIteration;
     std::optional<unsigned> latchLoop;
 };
 
@@ -83,13 +89,16 @@ struct VecScopeMemBarAnalysisResult {
     SmallVector<VecScopeLoopInfo> loops;
     SmallVector<AccessOccurrence> accesses;
     SmallVector<MemoryHazard> hazards;
+    // Hazards discharged by ordering proofs using cuts placement may remove.
+    // Recheck these obligations against the surviving cuts before any removal.
+    SmallVector<MemoryHazard> dischargedHazards;
     SmallVector<UnknownDependence> unknownDependences;
     SmallVector<ExistingBarrier> existingBarriers;
 };
 
 FailureOr<VecScopeMemBarAnalysisResult> runVecScopeMemBarAnalysis(Operation* scope);
 
-Operation* findSameIterationAnchor(Operation* producer, Operation* consumer, Operation* scope);
+Operation* findSameIterationAnchor(Operation* producer, Operation* consumer, const Operation* scope);
 
 } // namespace mlir::pto::vecscopemembar
 

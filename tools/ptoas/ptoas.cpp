@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 
 #include "ptoas_internal.h"
+#include "PTO/Transforms/VMILayoutPlanner.h"
 
 #include "mlir/Dialect/Arith/Transforms/BufferizableOpInterfaceImpl.h"
 #include "mlir/Dialect/Tensor/Transforms/BufferizableOpInterfaceImpl.h"
@@ -256,12 +257,33 @@ llvm::cl::opt<bool> enableInsertSync("enable-insert-sync",
                                             llvm::cl::desc("Enable automatic synchronization insertion pass"),
                                             llvm::cl::init(false));
 
+llvm::cl::opt<bool> deduplicateSlotEvents(
+    "pto-deduplicate-slot-events",
+    llvm::cl::desc("Deduplicate identical slot event protocols without changing their lifetime"),
+    llvm::cl::init(true));
+
 llvm::cl::opt<bool> enableVmiFastmath(
     "vmi-fastmath",
-    llvm::cl::desc("Enable VMI conversion fast paths that may change NaN "
-                   "results, including f32-to-bf16 narrowing. Enabled by "
-                   "default; pass --vmi-fastmath=false to disable"),
+    llvm::cl::desc("Select the VMI conversion state for the whole pipeline: it "
+                   "enables the conversion fast paths that may change NaN "
+                   "results, including f32-to-bf16 narrowing, and lets layout "
+                   "assignment offer the dense same-layout relation for those "
+                   "casts. Also contracts FP32 vmul + vadd into fused vmula, "
+                   "using a single rounding. Enabled by default; pass --vmi-fastmath=false to "
+                   "disable"),
     llvm::cl::init(true));
+
+llvm::cl::opt<unsigned> vmiLayoutMaxFrontierEntries(
+    "vmi-layout-max-frontier-entries",
+    llvm::cl::desc("Maximum VMI layout search frontier entries per component "
+                   "(must be positive)"),
+    llvm::cl::init(VMILayoutPlannerOptions{}.maxFrontierEntriesPerComponent));
+
+llvm::cl::opt<unsigned> vmiLayoutMaxTransitions(
+    "vmi-layout-max-transitions",
+    llvm::cl::desc("Maximum VMI layout search transitions per component "
+                   "(must be positive)"),
+    llvm::cl::init(VMILayoutPlannerOptions{}.maxTransitionsPerComponent));
 
 llvm::cl::opt<bool> planMemoryOrderBySize(
     "plan-memory-order-by-size",
@@ -378,8 +400,8 @@ llvm::cl::opt<bool> mlir::pto::emitMlirIR(
 
 llvm::cl::opt<std::string> mlir::pto::ptoTargetArch(
     "pto-arch",
-    llvm::cl::desc("Target Ascend architecture for codegen: a2, a3, or a5 (default: a3)"),
-    llvm::cl::value_desc("a2|a3|a5"),
+    llvm::cl::desc("Target architecture: a2, a3, a5, or linx (default: a3)"),
+    llvm::cl::value_desc("a2|a3|a5|linx"),
     llvm::cl::init("a3"));
 
 llvm::cl::opt<std::string> ptoBuildLevel(
@@ -401,6 +423,14 @@ llvm::cl::opt<bool> mlir::pto::emitVPTO(
 llvm::cl::opt<bool> mlir::pto::emitVPTOLLVMDialect(
     "emit-vpto-llvm-ir",
     llvm::cl::desc("Write translated VPTO LLVM IR to -o"),
+    llvm::cl::init(false));
+
+llvm::cl::opt<bool> mlir::pto::emitVPTODeviceObject(
+    "emit-vpto-device-object",
+    llvm::cl::desc(
+        "Write the merged relocatable AI Core device object to -o instead of "
+        "packaging a host fatobj; skips host-stub compilation; requires "
+        "--pto-backend=vpto and an explicit -o path"),
     llvm::cl::init(false));
 
 llvm::cl::opt<std::string> mlir::pto::cannOutputVersion(

@@ -46,9 +46,17 @@
 - **lowering to `pto.mi`:**
   ```
   f32: K × pto.vexpdif
-  f16: 2K × pto.vexpdif
+  f16: 2K × pto.vexpdif                  (L >= 128)
+  f16: 2K × pto.vexpdif + K × pto.vintlv (L < 128)
   ```
-  Fuses `vsub` + `vexp`.
+  Fuses `vsub` + `vexp`. The f16 form packs two elements per 32-bit lane, so
+  one `pto.vexpdif` instruction consumes only the EVEN or ODD half of every
+  physical source part. From one full f16 physical part up, the EVEN/ODD
+  halves are the deinterleaved result parts; below that (the public lane
+  counts 1, 2, 4, 8, and 64) no deinterleave bridge to a contiguous consumer
+  exists, so the layout keeps the source packed and the result contiguous
+  and one `pto.vintlv` merges the two halves back — every public lane count
+  uses the same interleave hardware entry.
 
 - **example:**
   ```mlir
@@ -438,6 +446,12 @@ loads at 64/128 lanes use bounded 2/4-block reads at aligned addresses.
 > **Category C** — contiguous-required. `pto.as` materializes `.contiguous()`
 > before these ops if the input layout is non-contiguous.
 
+Offsets are unsigned element positions: B32 memory requires 32-bit offsets,
+while B8/B16 memory requires 16-bit offsets. Signless offsets have unsigned
+index semantics. Active offsets must refer to valid elements. Duplicate active
+scatter offsets allow only one guaranteed write, whose value is undefined.
+
+
 ### `pto.vmi.vgather`
 
 - **semantics:** Indexed gather from UB at B32/B16 granularity. For each active
@@ -494,7 +508,7 @@ loads at 64/128 lanes use bounded 2/4-block reads at aligned addresses.
 
 - **syntax:**
   ```mlir
-  pto.vmi.vscatter %value, %dest, %offsets, %mask : !pto.vmi.vreg<L×T>, !pto.ptr<T, ub>, !pto.vmi.vreg<L×i32>, !pto.vmi.mask<L>
+  pto.vmi.vscatter %value, %dest, %offsets, %mask : !pto.vmi.vreg<L×T>, !pto.ptr<T, ub>, !pto.vmi.vreg<L×I>, !pto.vmi.mask<L>
   ```
 - **operands:**
 
@@ -502,12 +516,19 @@ loads at 64/128 lanes use bounded 2/4-block reads at aligned addresses.
   |---|---|---|
   | `value` | `!pto.vmi.vreg<L×T>` | Values to scatter |
   | `dest` | `!pto.ptr<T, ub>` | UB destination base pointer |
-  | `offsets` | `!pto.vmi.vreg<L×i32>` or `!pto.vmi.vreg<L×ui16>` | Per-lane element offset |
+  | `offsets` | `!pto.vmi.vreg<L×I>`, `I` = `i16`/`ui16`/`i32`/`ui32` | Per-lane element offset; width must match the rule below |
   | `mask` | `!pto.vmi.mask<L>` | Governing predicate |
 
 - **results:** *(none)*
 - **attributes:** `pmode`
 - **datatypes:** `i8`–`i32`, `f16`, `bf16`, `f32`
+- **element-width constraints:** 8-bit and 16-bit values require 16-bit
+  offsets (`i16` or `ui16`); 32-bit values require 32-bit offsets (`i32` or
+  `ui32`). Signless offsets have unsigned index semantics. Both
+  `pto.vmi.vscatter` and legacy `pto.vmi.scatter` verify this pairing before
+  layout assignment and level3 lowering, including when the mask still uses
+  logical `pred` granularity. For example, `i8`/`i16`/`f16`/`bf16` with `i32`
+  offsets is rejected at IR verification instead of failing in VPTO lowering.
 - **lowering to `pto.mi`:**
   ```
   K × pto.vscatter
@@ -524,7 +545,9 @@ loads at 64/128 lanes use bounded 2/4-block reads at aligned addresses.
   the low bytes of B16 request slots, bitcasts back to the original byte type,
   unpacks the matching predicate half to b16, and masks the last request group.
   The number of physical scatters is `ceil(L/64)` for B32 and `ceil(L/128)`
-  for B16/B8. Active indices must be valid and pairwise distinct.
+  for B16/B8. Active indices must be valid. Duplicate active offsets are
+  allowed: when multiple active lanes target the same element, only one write
+  is guaranteed and the written value is undefined.
 
 - **example:**
   ```mlir

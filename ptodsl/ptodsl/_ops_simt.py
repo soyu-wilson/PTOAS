@@ -12,7 +12,10 @@ math, synchronization, and pipe/buffer management."""
 
 from ._ops_imports import *  # noqa: F401,F403
 
+from ._scalar_adaptation import _pto_cast
+
 from ._ops_common import (
+    castptr,
     _coerce_i32_operand,
     _coerce_index,
     _event_attr,
@@ -220,45 +223,103 @@ def vote_ballot(pred):
     return wrap_surface_value(_pto.VoteBallotOp(unwrap_surface_value(pred)).result)
 
 
+# The ISA splits a warp with a 5-bit lane_mask whose only legal values are
+# 31, 30, 28, 24, 16 and 0, so a shuffle subgroup has 1, 2, 4, 8, 16 or 32 lanes.
+_SHUFFLE_WIDTHS = (1, 2, 4, 8, 16, 32)
+
+
 def _validate_shuffle_width(width, *, context: str):
-    if width not in (16, 32):
-        raise ValueError(f"{context} expects width to be 16 or 32, got {width}")
+    if isinstance(width, bool) or width not in _SHUFFLE_WIDTHS:
+        raise ValueError(
+            f"{context} expects width to be one of {_SHUFFLE_WIDTHS}, got {width}"
+        )
     return width
 
 
-def shuffle_idx(value, index, *, width=32):
-    """``pto.shuffle_idx`` – read a payload from an absolute SIMT lane index."""
+def _validate_shuffle_bound(bound, width, *, context: str):
+    """Validate the optional group-relative source-window boundary.
+
+    ``bound`` maps to the ISA's ``Rm[12:8]`` field (the manual calls it
+    ``max_ofst``): the hardware bounds the shuffled source lane to
+    ``group_base + bound % width`` (an upper bound for ``down``/``bfly``/``idx``
+    and a lower bound for ``up``) and returns the lane's own value outside that
+    window.
+    """
+    if bound is None:
+        return None
+    if isinstance(bound, bool) or not isinstance(bound, int):
+        raise TypeError(
+            f"{context} expects bound to be an int, got {type(bound).__name__}"
+        )
+    if bound < 0 or bound >= width:
+        raise ValueError(
+            f"{context} expects bound in [0, width) = [0, {width}), got {bound}"
+        )
+    return bound
+
+
+def shuffle_idx(value, index, *, width=32, bound=None):
+    """``pto.shuffle_idx`` – read a payload from an absolute SIMT lane index.
+
+    ``width`` is the subgroup size; ``bound`` optionally narrows the source
+    window inside each subgroup (see :func:`_validate_shuffle_bound`).
+    """
+    width = _validate_shuffle_width(width, context="shuffle_idx(..., width)")
     return wrap_surface_value(_pto.ShuffleIdxOp(
         unwrap_surface_value(value),
         _coerce_i32_operand(index, context="shuffle_idx(..., index)"),
-        width=_validate_shuffle_width(width, context="shuffle_idx(..., width)"),
+        width=width,
+        bound=_validate_shuffle_bound(
+            bound, width, context="shuffle_idx(..., bound)"
+        ),
     ).result)
 
 
-def shuffle_up(value, offset, *, width=32):
-    """``pto.shuffle_up`` – read a payload from a lower-index SIMT lane."""
+def shuffle_up(value, offset, *, width=32, bound=None):
+    """``pto.shuffle_up`` – read a payload from a lower-index SIMT lane.
+
+    ``bound`` acts as the lower bound of the source window for this mode.
+    """
+    width = _validate_shuffle_width(width, context="shuffle_up(..., width)")
     return wrap_surface_value(_pto.ShuffleUpOp(
         unwrap_surface_value(value),
         _coerce_i32_operand(offset, context="shuffle_up(..., offset)"),
-        width=_validate_shuffle_width(width, context="shuffle_up(..., width)"),
+        width=width,
+        bound=_validate_shuffle_bound(
+            bound, width, context="shuffle_up(..., bound)"
+        ),
     ).result)
 
 
-def shuffle_down(value, offset, *, width=32):
-    """``pto.shuffle_down`` – read a payload from a higher-index SIMT lane."""
+def shuffle_down(value, offset, *, width=32, bound=None):
+    """``pto.shuffle_down`` – read a payload from a higher-index SIMT lane.
+
+    ``bound`` acts as the upper bound of the source window for this mode.
+    """
+    width = _validate_shuffle_width(width, context="shuffle_down(..., width)")
     return wrap_surface_value(_pto.ShuffleDownOp(
         unwrap_surface_value(value),
         _coerce_i32_operand(offset, context="shuffle_down(..., offset)"),
-        width=_validate_shuffle_width(width, context="shuffle_down(..., width)"),
+        width=width,
+        bound=_validate_shuffle_bound(
+            bound, width, context="shuffle_down(..., bound)"
+        ),
     ).result)
 
 
-def shuffle_bfly(value, mask, *, width=32):
-    """``pto.shuffle_bfly`` – read a payload from a butterfly-selected SIMT lane."""
+def shuffle_bfly(value, mask, *, width=32, bound=None):
+    """``pto.shuffle_bfly`` – read a payload from a butterfly-selected SIMT lane.
+
+    ``bound`` acts as the upper bound of the source window for this mode.
+    """
+    width = _validate_shuffle_width(width, context="shuffle_bfly(..., width)")
     return wrap_surface_value(_pto.ShuffleBflyOp(
         unwrap_surface_value(value),
         _coerce_i32_operand(mask, context="shuffle_bfly(..., mask)"),
-        width=_validate_shuffle_width(width, context="shuffle_bfly(..., width)"),
+        width=width,
+        bound=_validate_shuffle_bound(
+            bound, width, context="shuffle_bfly(..., bound)"
+        ),
     ).result)
 
 
@@ -335,19 +396,48 @@ def stg(value, ptr_or_ref, offset=None, *, l1cache="cache", l2cache="nmfv"):
     )
 
 
+def _signless_atomic_carrier(elem_type):
+    """Return the signless carrier type for an integer atomic operand.
+
+    ``pto.atomic_*`` only accepts signless i32/i64 operands, while the PTODSL
+    surface may address si/ui buffers.  add/sub/and/or/xor are sign-agnostic
+    and min/max carry their comparison semantics in the ``signedness``
+    attribute, so the carrier can always be signless as long as the original
+    element type is restored on the result.
+    """
+    if not IntegerType.isinstance(elem_type):
+        return None
+    signless_type = IntegerType.get_signless(elem_type.width)
+    return None if elem_type == signless_type else signless_type
+
+
+def _cast_atomic_pointer(raw_ptr, carrier_type):
+    ptr_type = _pto.PtrType(raw_ptr.type)
+    carrier_ptr_type = _pto.PtrType.get(carrier_type, memory_space=ptr_type.memory_space)
+    return unwrap_surface_value(castptr(raw_ptr, carrier_ptr_type))
+
+
+def _cast_atomic_operand(raw_ptr, raw_value, carrier_type, context: str):
+    raw_ptr = _cast_atomic_pointer(raw_ptr, carrier_type)
+    raw_value = coerce_scalar_to_type(raw_value, carrier_type, context=f"{context} signless carrier")
+    return raw_ptr, raw_value
+
+
 def _atomic_binary(op_cls, ptr, value, *, l2cache, signedness, context: str):
     raw_ptr = unwrap_surface_value(ptr)
     elem_type = _pointer_element_type(raw_ptr, context=context)
     _validate_integer_signedness_only(elem_type, signedness, context=context)
     raw_value = coerce_scalar_to_type(value, elem_type, context=context)
+    carrier_type = _signless_atomic_carrier(elem_type)
+    if carrier_type is not None:
+        raw_ptr, raw_value = _cast_atomic_operand(raw_ptr, raw_value, carrier_type, context)
     kwargs = {"l2cache": _st_l2_cache_attr(l2cache, context=f"{context} l2cache")}
     if signedness is not None:
-        kwargs["signedness"] = _optional_signedness_attr(
-            signedness, context=f"{context} signedness"
-        )
-    return wrap_surface_value(
-        op_cls(raw_value.type, raw_ptr, raw_value, **kwargs).old
-    )
+        kwargs["signedness"] = _optional_signedness_attr(signedness, context=f"{context} signedness")
+    old = op_cls(raw_value.type, raw_ptr, raw_value, **kwargs).old
+    if carrier_type is not None:
+        old = _pto_cast(old, elem_type)
+    return wrap_surface_value(old)
 
 
 def atomic_exch(ptr, value, *, l2cache="nmfv"):
@@ -418,12 +508,20 @@ def atomic_cas(ptr, compare, value, *, l2cache="nmfv"):
     elem_type = _pointer_element_type(raw_ptr, context="atomic_cas(ptr, compare, value)")
     raw_compare = coerce_scalar_to_type(compare, elem_type, context="atomic_cas(compare)")
     raw_value = coerce_scalar_to_type(value, elem_type, context="atomic_cas(value)")
-    return wrap_surface_value(_pto.AtomicCasOp(
+    carrier_type = _signless_atomic_carrier(elem_type)
+    if carrier_type is not None:
+        raw_ptr = _cast_atomic_pointer(raw_ptr, carrier_type)
+        raw_compare = coerce_scalar_to_type(raw_compare, carrier_type, context="atomic_cas(compare) signless carrier")
+        raw_value = coerce_scalar_to_type(raw_value, carrier_type, context="atomic_cas(value) signless carrier")
+    old = _pto.AtomicCasOp(
         raw_ptr,
         raw_compare,
         raw_value,
         l2cache=_st_l2_cache_attr(l2cache, context="atomic_cas(..., l2cache)"),
-    ).old)
+    ).old
+    if carrier_type is not None:
+        old = _pto_cast(old, elem_type)
+    return wrap_surface_value(old)
 
 
 def prmt(lhs, rhs, selector):

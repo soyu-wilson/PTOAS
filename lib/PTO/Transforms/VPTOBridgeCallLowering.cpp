@@ -9,6 +9,7 @@
 // Lower resolved bridge IR to func.call at the start of VPTO LLVM lowering.
 // Declarations are derived from the registry descriptor, never from call-site
 // operand types, and object handles become their storage pointers directly.
+#include "PTO/Support/CodeConstants.h"
 #include "PTO/Transforms/Passes.h"
 #include "PTO/IR/VPTOBridgeRegistry.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -27,10 +28,10 @@ Type getBridgeABIType(MLIRContext *context, BridgeValueType value) {
   case BridgeValueKind::F32:
     return Float32Type::get(context);
   case BridgeValueKind::I32:
-    return IntegerType::get(context, 32);
+      return IntegerType::get(context, mlir::pto::kValue32);
   case BridgeValueKind::I64:
   case BridgeValueKind::U64:
-    return IntegerType::get(context, 64);
+      return IntegerType::get(context, mlir::pto::kValue64);
   case BridgeValueKind::Pointer:
     return LLVM::LLVMPointerType::get(
         context, value.space == BridgePointerSpace::Global ? 1 : 0);
@@ -103,7 +104,7 @@ struct LowerBridgeCalls final
   // create inside a loop does not grow the stack; the void init stays in place.
   LogicalResult lowerCreate(BridgeObjectCreateOp create, StringAttr initSymbol,
                             func::FuncOp function,
-                            DenseMap<Value, Value> &storageByHandle) {
+                            DenseMap<Value, Value> &storageByHandle) const {
     const BridgeFunctionDesc *desc = findBridgeFunction(create.getEntry());
     const bool validContract = desc && desc->createsObject &&
                                desc->storageSize != 0 && desc->storageAlign != 0;
@@ -133,7 +134,7 @@ struct LowerBridgeCalls final
   }
 
   LogicalResult lowerCall(BridgeCallOp call, StringAttr symbol,
-                          const DenseMap<Value, Value> &storageByHandle) {
+                          const DenseMap<Value, Value> &storageByHandle) const {
     const BridgeFunctionDesc *desc = findBridgeFunction(call.getEntry());
     if (!desc) {
       return call.emitError("bridge call has no registered entry");
@@ -209,7 +210,8 @@ struct LowerBridgeCalls final
   /// Lowers one function body. Handles never escape their function, so the
   /// storage of each object is tracked here rather than module-wide.
   LogicalResult lowerFunction(func::FuncOp function,
-                              const SymbolsByOp &symbols) {
+                              const SymbolsByOp &symbols) const
+  {
     DenseMap<Value, Value> storageByHandle;
     SmallVector<BridgeObjectCreateOp> creates;
     SmallVector<BridgeCallOp> calls;
@@ -222,11 +224,15 @@ struct LowerBridgeCalls final
     });
     bool hadError = false;
     for (BridgeObjectCreateOp create : creates) {
-      hadError |= failed(lowerCreate(create, symbols.lookup(create), function,
-                                     storageByHandle));
+      if (failed(lowerCreate(create, symbols.lookup(create), function,
+                             storageByHandle))) {
+        hadError = true;
+      }
     }
     for (BridgeCallOp call : calls) {
-      hadError |= failed(lowerCall(call, symbols.lookup(call), storageByHandle));
+      if (failed(lowerCall(call, symbols.lookup(call), storageByHandle))) {
+        hadError = true;
+      }
     }
     if (hadError) {
       return failure();

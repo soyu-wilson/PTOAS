@@ -59,8 +59,13 @@ class _TileNamespace:
     extract = staticmethod(_ops.textract)
     insert = staticmethod(_ops.tinsert)
     concat = staticmethod(_ops.tconcat)
+    concatidx = staticmethod(_ops.tconcatidx)
+    interleave = staticmethod(_ops.tinterleave)
+    deinterleave = staticmethod(_ops.tdeinterleave)
+    prefetch = staticmethod(_ops.tprefetch)
     matmul = staticmethod(_ops.tmatmul)
     matmul_acc = staticmethod(_ops.tmatmul_acc)
+    matmul_bias = staticmethod(_ops.tmatmul_bias)
     matmul_mx = staticmethod(_ops.tmatmul_mx)
     matmul_mx_acc = staticmethod(_ops.tmatmul_mx_acc)
     matmul_mx_bias = staticmethod(_ops.tmatmul_mx_bias)
@@ -99,7 +104,9 @@ class _TileNamespace:
 
     add = staticmethod(_ops.tadd)
     addrelu = staticmethod(_ops.taddrelu)
+    addc = staticmethod(_ops.taddc)
     sub = staticmethod(_ops.tsub)
+    subc = staticmethod(_ops.tsubc)
     mul = staticmethod(_ops.tmul)
     div = staticmethod(_ops.tdiv)
 
@@ -114,6 +121,9 @@ class _TileNamespace:
     subs = staticmethod(_ops.tsubs)
     muls = staticmethod(_ops.tmuls)
     divs = staticmethod(_ops.tdivs)
+    addsc = staticmethod(_ops.taddsc)
+    subsc = staticmethod(_ops.tsubsc)
+    axpy = staticmethod(_ops.taxpy)
 
     @staticmethod
     def rems(src, scalar, dst, *, tmp=None):
@@ -135,9 +145,13 @@ class _TileNamespace:
     sqrt = staticmethod(_ops.tsqrt)
     rsqrt = staticmethod(_ops.trsqrt)
     recip = staticmethod(_ops.trecip)
+    pow = staticmethod(_ops.tpow)
+    pows = staticmethod(_ops.tpows)
     abs = staticmethod(_ops.tabs)
     neg = staticmethod(_ops.tneg)
     dequant = staticmethod(_ops.tdequant)
+    quant = staticmethod(_ops.tquant)
+    quant_mx = staticmethod(_ops.tquant_mx)
     print = staticmethod(_ops.tprint)
     dump = staticmethod(_ops.tdump)
 
@@ -168,19 +182,25 @@ class _TileNamespace:
         return _ops.trowprod(src, _resolve_row_reduction_tmp(src, tmp), dst)
 
     @staticmethod
-    def rowargmax(src, dst, *, tmp=None):
-        return _ops.trowargmax(src, _resolve_row_reduction_tmp(src, tmp), dst)
+    def rowargmax(src, dst_idx, dst_val=None, *, tmp=None):
+        return _ops.trowargmax(src, dst_idx, dst_val, tmp=tmp)
 
     @staticmethod
-    def rowargmin(src, dst, *, tmp=None):
-        return _ops.trowargmin(src, _resolve_row_reduction_tmp(src, tmp), dst)
+    def rowargmin(src, dst_idx, dst_val=None, *, tmp=None):
+        return _ops.trowargmin(src, dst_idx, dst_val, tmp=tmp)
 
     colsum = staticmethod(_ops.tcolsum)
     colmax = staticmethod(_ops.tcolmax)
     colmin = staticmethod(_ops.tcolmin)
     colprod = staticmethod(_ops.tcolprod)
-    colargmax = staticmethod(_ops.tcolargmax)
-    colargmin = staticmethod(_ops.tcolargmin)
+
+    @staticmethod
+    def colargmax(src, dst_idx, dst_val=None, *, tmp=None):
+        return _ops.tcolargmax(src, dst_idx, dst_val, tmp=tmp)
+
+    @staticmethod
+    def colargmin(src, dst_idx, dst_val=None, *, tmp=None):
+        return _ops.tcolargmin(src, dst_idx, dst_val, tmp=tmp)
 
     cmp = staticmethod(_ops.tcmp)
     cmps = staticmethod(_ops.tcmps)
@@ -211,12 +231,15 @@ class _TileNamespace:
     gather = staticmethod(_ops.tgather)
     gatherb = staticmethod(_ops.tgatherb)
     scatter = staticmethod(_ops.tscatter)
+    mgather = staticmethod(_ops.mgather)
+    mscatter = staticmethod(_ops.mscatter)
 
     tri = staticmethod(_ops.ttri)
     histogram = staticmethod(_ops.tthistogram)
 
     sel = staticmethod(_ops.tsel)
     sels = staticmethod(_ops.tsels)
+    partsel = staticmethod(_ops.tpartsel)
     cvt = staticmethod(_ops.tcvt)
     ci = staticmethod(_ops.tci)
 
@@ -236,8 +259,12 @@ class _TileNamespace:
     partmul = staticmethod(_ops.tpartmul)
     partmax = staticmethod(_ops.tpartmax)
     partmin = staticmethod(_ops.tpartmin)
+    partargmax = staticmethod(_ops.tpartargmax)
+    partargmin = staticmethod(_ops.tpartargmin)
 
     fillpad = staticmethod(_ops.tfillpad)
+
+    sync = staticmethod(_ops.tsync)
 
 
 tile = _TileNamespace()

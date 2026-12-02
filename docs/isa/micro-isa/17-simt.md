@@ -26,7 +26,16 @@ not by themselves read lane or thread state or select SIMT execution.
 - The SIMT body is a normal `func.func` with the `pto.simt_entry` attribute.
 - Each active workitem executes the same SIMT body with its own scalar SSA
   values, thread coordinates, lane id, and lane-mask state.
-- SIMT scalar memory offsets are element offsets, not byte offsets.
+- SIMT scalar memory offsets are element offsets, not byte offsets. They are
+  **signed element displacements**: positive values advance the base pointer and
+  negative values move it toward lower addresses. An offset is written either
+  with the platform `index` type or with a 32/64-bit signless integer
+  (`i32`, `i64`), declared in the type list right after the base pointer type,
+  as in `%p[%off] : !pto.ptr<i32, ub>, index -> i32`. Narrower widths
+  (`i1`/`i8`/`i16`) are rejected because that is the width contract the offset
+  shares with `pto.vmi`, which derives per-chunk and per-group offsets in the
+  offset's own type; these SIMT ops themselves widen the offset once and derive
+  nothing from it. These ops perform no bounds checking.
 - Vector-register ops such as `pto.vlds`, `pto.vadd`, and `pto.vsts` belong to
   normal vector code, not to the SIMT body.
 
@@ -36,7 +45,7 @@ Example SIMT body:
 func.func @body(%dst: !pto.ptr<i32, ub>) attributes {pto.simt_entry} {
   %tx = pto.get_tid_x : i32
   %idx = arith.index_castui %tx : i32 to index
-  pto.store %tx, %dst[%idx] : !pto.ptr<i32, ub>, i32
+  pto.store %tx, %dst[%idx] : !pto.ptr<i32, ub>, index, i32
   return
 }
 ```
@@ -199,7 +208,10 @@ linear_tid = tid_x + dim_x * (tid_y + dim_y * tid_z)
 - **outputs:** One `i32` grid dimension. The value is a positive count, so
   `0 < grid_dim` always holds.
 - **constraints and limitations:** Use grid dimensions with block dimensions and
-  block indices when deriving global workitem coordinates.
+  block indices when deriving global workitem coordinates. The VPTO SIMT grid
+  is one-dimensional over blocks: `grid_dim_x` is the block count of the
+  launch and `grid_dim_y` / `grid_dim_z` are always `1`; the `simt_launch`
+  dimensions configure block dimensions, not grid dimensions.
 
 ### `pto.get_block_idx_x` / `pto.get_block_idx_y` / `pto.get_block_idx_z`
 
@@ -259,6 +271,23 @@ get_lanemask_ge = bits for lanes laneid .. subgroup_width-1
 
 ---
 
+## Implicit active-lane mask (lane collectives)
+
+Vote, shuffle and redux ops are lane collectives: their result is a function of
+the lanes that participate at the execution point, not only of their SSA
+operands. Every one of them therefore declares an implicit **read** of the
+active-lane mask (`pto.simt_active_lane_mask`), which is what keeps the
+compiler from merging, hoisting or duplicating a collective across divergent
+control flow (issue 1740). Duplicate collectives inside one basic block still
+share one evaluation, because the mask cannot change inside a block, and an
+unused collective is still removed like any other read-only operation.
+
+The lane-mask queries (`pto.get_lanemask_eq/le/lt/ge/gt`) do not depend on
+participation - they are pure functions of the physical lane id - and remain
+`Pure`.
+
+---
+
 ## Vote Ops
 
 Vote ops consume one `i1` predicate from each participating active lane and
@@ -302,19 +331,23 @@ Example:
 ## Shuffle Ops
 
 Shuffle ops exchange values between participating lanes. The source value and
-result have the same type.
+result have the same type. The 32-lane warp is split into subgroups of `width`
+lanes, and a shuffle only reads lanes of the caller's own subgroup: a source
+lane that falls outside the subgroup, or outside the source window selected by
+`bound`, hands the caller its own value back.
 
 ### `pto.shuffle_idx`
 
 - **syntax:** `%r = pto.shuffle_idx %value, %index {width = 16 : i32} : T, i32 -> T`
-- **semantics:** Read `%value` from absolute `%index` inside the current
-  subgroup.
-- **inputs:** `%value` is the current lane's payload. `%index` is the
-  source lane index inside the subgroup.
+- **semantics:** Read `%value` from the absolute lane
+  `group_base + %index % width` of the current subgroup; `%index` wraps around
+  the subgroup.
+- **inputs:** `%value` is the current lane's payload. `%index` is the source
+  lane index inside the subgroup.
 - **outputs:** `%r` is the selected source lane's value.
 - **constraints and limitations:** `T` is `i32`, `i64`, `f16`, `f32`, or
-  `vector<2xf16>`. `%index` is `i32`. `width` is `16` or `32` and defaults to
-  `32`.
+  `vector<2xf16>`. `%index` is `i32`. `width` is `1`, `2`, `4`, `8`, `16` or
+  `32` and defaults to `32`.
 
 ### `pto.shuffle_up` / `pto.shuffle_down` / `pto.shuffle_bfly`
 
@@ -323,23 +356,38 @@ result have the same type.
 %u = pto.shuffle_up %value, %offset : T, i32 -> T
 %d = pto.shuffle_down %value, %offset : T, i32 -> T
 %b = pto.shuffle_bfly %value, %mask : T, i32 -> T
+%w = pto.shuffle_down %value, %offset {bound = 3 : i32, width = 8 : i32} : T, i32 -> T
 ```
 - **semantics:**
 ```text
 group_base = floor(lane / width) * width
 local_lane = lane - group_base
+max_lane   = group_base + bound % width
 shuffle_up:   source = group_base + local_lane - offset
 shuffle_down: source = group_base + local_lane + offset
 shuffle_bfly: source = group_base + (local_lane xor mask)
-result        = value[source] when source is a valid participating lane
+in_window  = (mode == up) ? source >= max_lane : source <= max_lane
+result     = value[source] when in_window, else value[lane]
 ```
 - **inputs:** `%value` is the current lane's payload. `%offset` is the
   relative lane distance. `%mask` is the XOR mask for butterfly selection.
-- **outputs:** The selected source lane's value.
+- **outputs:** The selected source lane's value, or the caller's own value when
+  the source lane falls outside the source window.
 - **constraints and limitations:** `T` is `i32`, `i64`, `f16`, `f32`, or
   `vector<2xf16>`. Control operands are `i32`. The optional `width` attribute is
-  `16` or `32` and defaults to `32`. Out-of-range source-lane behavior is
-  target-scoped and should not be used for portable algorithms.
+  `1`, `2`, `4`, `8`, `16` or `32` and defaults to `32`. The optional `bound`
+  attribute bounds the source window inside each subgroup and must be in
+  `[0, width)`; it defaults to the widest window (`width - 1` for
+  `shuffle_down`/`shuffle_bfly`/`shuffle_idx`, `0` for `shuffle_up`). A source
+  lane outside the window yields the caller's own value; a source lane that is
+  not active yields an undefined result.
+
+- **hardware mapping:** each op lowers to one `SHFL.mode` instruction whose
+  `Rm` control word is `Rm[4:0] = index | offset | mask`,
+  `Rm[12:8] = bound` (the ISA names this field `max_ofst`) and
+  `Rm[20:16] = 32 - width`. The instruction also
+  reports, per lane, whether the value came from another lane; PTO exposes only
+  the value.
 
 ---
 
@@ -456,24 +504,24 @@ support. For ordinary typed access without SIMT scope or cache controls, use
 
 ### `pto.ldg`
 
-- **syntax:** `%value = pto.ldg %ptr[%offset] l1cache(...)? l2cache(...)? attr-dict : !pto.ptr<T, gm> -> T`
+- **syntax:** `%value = pto.ldg %ptr[%offset] l1cache(...)? l2cache(...)? attr-dict : !pto.ptr<T, gm>, index -> T`
 - **accepted forms:**
 
 ```mlir
 // GM load with default cache controls: l1cache(cache) and l2cache(nmfv).
-%value = pto.ldg %gm[%offset] : !pto.ptr<T, gm> -> T
+%value = pto.ldg %gm[%offset] : !pto.ptr<T, gm>, index -> T
 
 // GM load with an explicit L1 cache control.
-%value = pto.ldg %gm[%offset] l1cache(cache) : !pto.ptr<T, gm> -> T
+%value = pto.ldg %gm[%offset] l1cache(cache) : !pto.ptr<T, gm>, index -> T
 
 // GM load with explicit L1 and L2 cache controls.
-%value = pto.ldg %gm[%offset] l1cache(uncache) l2cache(nmpref) : !pto.ptr<T, gm> -> T
+%value = pto.ldg %gm[%offset] l1cache(uncache) l2cache(nmpref) : !pto.ptr<T, gm>, index -> T
 ```
 
 - **semantics:** Load one element from GM at `%ptr + %offset` using the
   selected cache controls.
-- **inputs:** `%ptr` is a `!pto.ptr<T, gm>`. `%offset` is an `index` element
-  offset, not a byte offset.  For ``!pto.ptr<vector<2xf32>, gm>``, offset 1
+- **inputs:** `%ptr` is a `!pto.ptr<T, gm>`. `%offset` is an element offset
+  (`index`, `i32` or `i64`), not a byte offset.  For ``!pto.ptr<vector<2xf32>, gm>``, offset 1
   advances by 8 bytes (2 × sizeof(f32)).
 - **attributes:** `l1cache` may be `l1cache(cache)` or `l1cache(uncache)` and
   defaults to `cache`. `l2cache(...)` uses the load L2 cache table and defaults
@@ -493,24 +541,24 @@ support. For ordinary typed access without SIMT scope or cache controls, use
 
 ### `pto.stg`
 
-- **syntax:** `pto.stg %value, %ptr[%offset] l1cache(...)? l2cache(...)? attr-dict : !pto.ptr<T, gm>, T`
+- **syntax:** `pto.stg %value, %ptr[%offset] l1cache(...)? l2cache(...)? attr-dict : !pto.ptr<T, gm>, index, T`
 - **accepted forms:**
 
 ```mlir
 // GM store with default cache controls: l1cache(cache) and l2cache(nmfv).
-pto.stg %value, %gm[%offset] : !pto.ptr<T, gm>, T
+pto.stg %value, %gm[%offset] : !pto.ptr<T, gm>, index, T
 
 // GM store with an explicit L1 cache control.
-pto.stg %value, %gm[%offset] l1cache(cache) : !pto.ptr<T, gm>, T
+pto.stg %value, %gm[%offset] l1cache(cache) : !pto.ptr<T, gm>, index, T
 
 // GM store with explicit L1 and L2 cache controls.
-pto.stg %value, %gm[%offset] l1cache(uncache) l2cache(wtsred) : !pto.ptr<T, gm>, T
+pto.stg %value, %gm[%offset] l1cache(uncache) l2cache(wtsred) : !pto.ptr<T, gm>, index, T
 ```
 
 - **semantics:** Store one element to GM at `%ptr + %offset` using the
   selected cache controls.
 - **inputs:** `%value` is the element to write. `%ptr` is a
-  `!pto.ptr<T, gm>`. `%offset` is an `index` element offset
+  `!pto.ptr<T, gm>`. `%offset` is an element offset (`index`, `i32` or `i64`)
   (same element-level semantics as `pto.ldg`).
 - **attributes:** `l1cache` may be `l1cache(cache)` or `l1cache(uncache)` and
   defaults to `cache`. `l2cache(...)` uses the store/atomic L2 cache table and
@@ -525,9 +573,9 @@ Example:
 ```mlir
 %tx = pto.get_tid_x : i32
 %idx = arith.index_castui %tx : i32 to index
-%loaded = pto.load %gm[%idx] : !pto.ptr<i32, gm> -> i32
+%loaded = pto.load %gm[%idx] : !pto.ptr<i32, gm>, index -> i32
 %sum = arith.addi %loaded, %tx : i32
-pto.store %sum, %gm[%idx] : !pto.ptr<i32, gm>, i32
+pto.store %sum, %gm[%idx] : !pto.ptr<i32, gm>, index, i32
 ```
 
 ---
@@ -946,10 +994,10 @@ Example:
 func.func @body(%ub: !pto.ptr<i32, ub>) attributes {pto.simt_entry} {
   %tx = pto.get_tid_x : i32
   %idx = arith.index_castui %tx : i32 to index
-  pto.store %tx, %ub[%idx] : !pto.ptr<i32, ub>, i32
+  pto.store %tx, %ub[%idx] : !pto.ptr<i32, ub>, index, i32
   pto.syncthreads
-  %v = pto.load %ub[%idx] : !pto.ptr<i32, ub> -> i32
-  pto.store %v, %ub[%idx] : !pto.ptr<i32, ub>, i32
+  %v = pto.load %ub[%idx] : !pto.ptr<i32, ub>, index -> i32
+  pto.store %v, %ub[%idx] : !pto.ptr<i32, ub>, index, i32
   return
 }
 ```
@@ -1014,7 +1062,7 @@ Example:
 func.func @stage0(%dst: !pto.ptr<i32, ub>) attributes {pto.simt_entry} {
   %tx = pto.get_tid_x : i32
   %idx = arith.index_castui %tx : i32 to index
-  pto.store %tx, %dst[%idx] : !pto.ptr<i32, ub>, i32
+  pto.store %tx, %dst[%idx] : !pto.ptr<i32, ub>, index, i32
   pto.keep %tx {slot = 0 : i64} : i32
   pto.syncthreads
   return
@@ -1025,7 +1073,7 @@ func.func @stage1(%dst: !pto.ptr<i32, ub>) attributes {pto.simt_entry} {
   %tx = pto.get_tid_x : i32
   %idx = arith.index_castui %tx : i32 to index
   %sum = arith.addi %tx0, %tx : i32
-  pto.store %sum, %dst[%idx] : !pto.ptr<i32, ub>, i32
+  pto.store %sum, %dst[%idx] : !pto.ptr<i32, ub>, index, i32
   return
 }
 ```
@@ -1052,6 +1100,12 @@ For pipeline synchronization semantics, see
 [`01-pipeline-sync.md`](01-pipeline-sync.md). Do not use pipeline barriers as a
 substitute for lane collectives: vote, shuffle, redux, and atomic ops are the
 SIMT-specific mechanisms documented in this chapter.
+
+A `PIPE_ALL` barrier placed inside a `pto.simt_entry` is lowered to the SIMT
+workitem barrier intrinsic rather than the scalar pipeline barrier. Other pipe
+barriers are rejected inside SIMT scopes because they have no SIMT-scope
+equivalent. Prefer `pto.syncthreads` when a workitem barrier is intended, and
+keep pipeline barriers around the SIMT call.
 
 ---
 
@@ -1097,7 +1151,7 @@ module attributes {pto.target_arch = "a5",
     %lane_base = arith.muli %ty, %c32_i32 : i32
     %idx_i32 = arith.addi %lane_base, %tx : i32
     %idx = arith.index_castui %idx_i32 : i32 to index
-    pto.store %xyz, %dst[%idx] : !pto.ptr<i32, ub>, i32
+    pto.store %xyz, %dst[%idx] : !pto.ptr<i32, ub>, index, i32
     return
   }
 }

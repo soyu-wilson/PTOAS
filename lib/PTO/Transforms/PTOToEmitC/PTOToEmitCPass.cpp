@@ -11,6 +11,7 @@
 
 #include "PTOToEmitCPatterns.h"
 #include "PTO/Transforms/Passes.h"
+#include "PTO/Transforms/Tf32ModeSupport.h"
 #include <set>
 
 #include "mlir/Target/Cpp/CppEmitter.h"
@@ -664,11 +665,22 @@ struct EmitPTOManualPass
     if (dumpResult.wasInterrupted()) {
       return signalPassFailure();
     }
+    const WalkResult tf32Result = mop.walk([](Operation *op) -> WalkResult {
+        if (failed(pto::verifyTf32ModeSupported(op))) {
+            return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+    });
+    if (tf32Result.wasInterrupted()) {
+        return signalPassFailure();
+    }
     if (failed(validateAndAnnotate(mop))) {
       return signalPassFailure();
     }
 
     emitPreambleHelpers(mop, ctx);
+
+    prepareTileMatmulTf32Regions(mop);
 
     if (failed(preLowerSCF(mop, ctx)))
       return signalPassFailure();
@@ -681,10 +693,40 @@ struct EmitPTOManualPass
     if (failed(cleanupConversionCasts(mop, typeConverter))) {
         return signalPassFailure();
     }
+    fuseDescriptorAssignments(mop);
     eraseDeadPureEmitCValueOps(mop);
     fixLoopInductionVariables(mop);
     eraseDeadTileVariables(mop);
     eraseDeadConstants(mop);
+  }
+
+  static void fuseDescriptorAssignments(ModuleOp mop)
+  {
+      SmallVector<emitc::CallOpaqueOp> captures;
+      mop.walk([&](emitc::CallOpaqueOp call) {
+          if (call->hasAttr("__pto.tile_descriptor_capture")) {
+              captures.push_back(call);
+          }
+      });
+      for (auto call : captures) {
+          if (call->getNumOperands() != 1 || call.getNumResults() != 1 || !call->hasOneUse()) {
+              continue;
+          }
+          Value copied = call.getResult(0);
+          auto assignment = dyn_cast<emitc::AssignOp>(*copied.getUsers().begin());
+          if (!assignment || assignment->getOperand(1) != copied) {
+              continue;
+          }
+          // A direct variable destination and adjacent assignment introduce
+          // no intervening evaluation that could change the captured state.
+          Value destination = assignment->getOperand(0);
+          if (!destination.getDefiningOp<emitc::VariableOp>() ||
+              call->getNextNode() != assignment.getOperation()) {
+              continue;
+          }
+          assignment->setOperand(1, call.getOperand(0));
+          call.erase();
+      }
   }
 
   LogicalResult validateAndAnnotate(ModuleOp mop) const
@@ -739,9 +781,21 @@ struct EmitPTOManualPass
     bool bitcast = false;
     bool convTileInit = false;
     bool debugHeader = false;
+    bool urmaSession = false;
+    bool urmaGather = false;
+    bool urmaScatter = false;
   };
 
   static void setHelperFlagsForOp(Operation *op, HelperFlags &flags) {
+    if (isa<pto::BuildUrmaSessionOp>(op)) {
+      flags.urmaSession = true;
+    }
+    if (isa<pto::TPutAsyncGatherOp>(op)) {
+      flags.urmaGather = true;
+    }
+    if (isa<pto::TGetAsyncScatterOp>(op)) {
+      flags.urmaScatter = true;
+    }
     if (isa<mlir::pto::AssertOp>(op)) {
       flags.debugHeader = true;
     }
@@ -757,10 +811,12 @@ struct EmitPTOManualPass
       if (isa<mlir::pto::TensorViewType>(init.getGmAddr().getType()))
         flags.globalTensorData = true;
     }
-    if (isa<mlir::pto::PartitionViewOp>(op))
-      flags.globalTensorData = true;
+    bool mayExtractGlobalTensorData = isa<mlir::pto::PartitionViewOp, memref::SubViewOp, memref::ReinterpretCastOp>(op);
+    if (mayExtractGlobalTensorData) {
+        flags.globalTensorData = true;
+    }
     if (auto load = dyn_cast<mlir::pto::TLoadOp>(op))
-      setTLoadHelperFlags(load, flags);
+        setTLoadHelperFlags(load, flags);
     if (auto alloc = dyn_cast<mlir::pto::AllocTileOp>(op)) {
       if (isa<mlir::pto::ConvTileBufType>(alloc.getResult().getType()))
         flags.convTileInit = true;
@@ -818,8 +874,97 @@ struct EmitPTOManualPass
     (void)flags;
   }
 
-  // Emit the optional runtime helper snippets (global-tensor data accessor,
-  // event-id array, TRandom, auto-sync tail, bitcast) needed by this module.
+  // Emit the optional runtime helper snippets needed by this module.
+  static void emitUrmaPrepareHelper(OpBuilder& builder, Location loc)
+  {
+      builder.create<emitc::VerbatimOp>(loc, builder.getStringAttr(R"cpp(
+#if defined(__CCE_AICORE__)
+          template <
+              bool HasPayload, pto::comm::urma::UrmaCqePolicy Policy, pto::comm::AsyncSubmitMode SubmitMode,
+              uint32_t BatchSize>
+          static AICORE inline bool ptoas_urma_prepare(
+              __gm__ const uint8_t* remotes, uint32_t remoteCount, __gm__ const uint8_t* segments,
+              uint32_t segmentCount, pto::comm::AsyncSession& session)
+          {
+              if (!session.valid || session.engine != pto::comm::DmaEngine::URMA ||
+                  (HasPayload &&
+                   (remoteCount == 0u || segmentCount == 0u || remotes == nullptr || segments == nullptr))) {
+                  return false;
+              }
+              session.cfg.urma.cqePolicy = Policy;
+              session.submitMode = SubmitMode;
+              session.batchSize = BatchSize;
+              return true;
+          }
+#endif
+      )cpp"));
+  }
+
+  static void emitUrmaGatherHelper(OpBuilder& builder, Location loc)
+  {
+      builder.create<emitc::VerbatimOp>(loc, builder.getStringAttr(R"cpp(
+#if defined(__CCE_AICORE__)
+          template <
+              bool HasPayload, pto::comm::urma::UrmaCqePolicy Policy, pto::comm::AsyncSubmitMode SubmitMode,
+              uint32_t BatchSize>
+          static AICORE inline pto::comm::AsyncEvent ptoas_urma_gather(
+              __gm__ const uint8_t* remotes, uint32_t remoteCount, __gm__ const uint8_t* segments,
+              uint32_t segmentCount, pto::comm::AsyncSession& session)
+          {
+              if (!ptoas_urma_prepare<HasPayload, Policy, SubmitMode, BatchSize>(
+                      remotes, remoteCount, segments, segmentCount, session)) {
+                  return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
+              }
+              return pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(
+                  reinterpret_cast<__gm__ const pto::comm::GatherDestination*>(remotes), remoteCount,
+                  reinterpret_cast<__gm__ const pto::comm::GatherSegment*>(segments), segmentCount, session);
+          }
+#endif
+      )cpp"));
+  }
+
+  static void emitUrmaScatterHelper(OpBuilder& builder, Location loc)
+  {
+      builder.create<emitc::VerbatimOp>(loc, builder.getStringAttr(R"cpp(
+#if defined(__CCE_AICORE__)
+          template <
+              bool HasPayload, pto::comm::urma::UrmaCqePolicy Policy, pto::comm::AsyncSubmitMode SubmitMode,
+              uint32_t BatchSize>
+          static AICORE inline pto::comm::AsyncEvent ptoas_urma_scatter(
+              __gm__ const uint8_t* remotes, uint32_t remoteCount, __gm__ const uint8_t* segments,
+              uint32_t segmentCount, pto::comm::AsyncSession& session)
+          {
+              if (!ptoas_urma_prepare<HasPayload, Policy, SubmitMode, BatchSize>(
+                      remotes, remoteCount, segments, segmentCount, session)) {
+                  return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
+              }
+              return pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
+                  reinterpret_cast<__gm__ const pto::comm::ScatterSegment*>(segments), segmentCount,
+                  reinterpret_cast<__gm__ const pto::comm::ScatterSource*>(remotes), remoteCount, session);
+          }
+#endif
+      )cpp"));
+  }
+
+  static void emitUrmaHelpers(OpBuilder& builder, Location loc, const HelperFlags& flags)
+  {
+      builder.create<emitc::VerbatimOp>(loc, builder.getStringAttr(R"cpp(
+#if defined(__CPU_SIM) || (defined(__CCE_AICORE__) && (!defined(PTO_URMA_SUPPORTED) || \
+                                                                 !defined(__NPU_ARCH__) || (__NPU_ARCH__ != 3510)))
+#error "PTOAS URMA Gather/Scatter requires A5 (NPU_ARCH 3510) with URMA support"
+#endif
+      )cpp"));
+      if (flags.urmaGather || flags.urmaScatter) {
+          emitUrmaPrepareHelper(builder, loc);
+      }
+      if (flags.urmaGather) {
+          emitUrmaGatherHelper(builder, loc);
+      }
+      if (flags.urmaScatter) {
+          emitUrmaScatterHelper(builder, loc);
+      }
+  }
+
   static void emitConvTileInitHelper(OpBuilder &builder, Location loc) {
     builder.create<emitc::VerbatimOp>(
         loc, builder.getStringAttr(R"cpp(
@@ -855,7 +1000,6 @@ static AICORE inline void PTOAS__INIT_CONVTILE_CONFIG(
 }
 )cpp"));
   }
-
 
   static void emitPreambleRuntimeHelpers(ModuleOp mop, OpBuilder &builder,
                                          const HelperFlags &flags) {
@@ -899,6 +1043,9 @@ static AICORE inline void PTOAS__TRANDOM(
     if (flags.convTileInit) {
       emitConvTileInitHelper(builder, loc);
     }
+    if (flags.urmaSession || flags.urmaGather || flags.urmaScatter) {
+      emitUrmaHelpers(builder, loc, flags);
+    }
   }
 
   // Emit the always-present auto-sync tail helper plus the optional
@@ -936,7 +1083,7 @@ static AICORE inline void PTOAS__DCCI_SINGLE_CACHE_LINE(Ptr ptr) {
       builder.create<emitc::VerbatimOp>(
           loc, builder.getStringAttr(R"cpp(
 template <typename To, typename From>
-static inline To ptoas_bitcast(From from) {
+static AICORE inline To ptoas_bitcast(From from) {
   static_assert(sizeof(To) == sizeof(From), "ptoas_bitcast: size mismatch");
   To to;
   __builtin_memcpy(&to, &from, sizeof(To));
@@ -1137,6 +1284,16 @@ static inline To ptoas_bitcast(From from) {
     if (isFoldableBridgeCast(output, inTy, outTy, typeConverter)) {
       output.replaceAllUsesWith(input);
       return success();
+    }
+
+    // A GlobalTensor is a descriptor, not a pointer-convertible object.
+    bool extractsGlobalTensorData = isEmitCGlobalTensorLikeType(inTy) && isEmitCPointerLikeType(outTy);
+    if (extractsGlobalTensorData) {
+        OpBuilder builder(cast);
+        auto extracted = builder.create<emitc::CallOpaqueOp>(
+            cast.getLoc(), outTy, "PTOAS__GLOBAL_TENSOR_DATA", ArrayAttr{}, ArrayAttr{}, ValueRange{input});
+        output.replaceAllUsesWith(extracted.getResult(0));
+        return success();
     }
 
     // Tile-backed pointer extraction must lower via PTOAS__TILE_DATA.
