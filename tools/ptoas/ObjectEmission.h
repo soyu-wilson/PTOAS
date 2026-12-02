@@ -185,6 +185,15 @@ LogicalResult emitVPTODeviceObjectsLLVM(
     llvm::ArrayRef<BridgeWrapperTU> bridgeWrappers = {},
     PrintDTDataMode printMode = PrintDTDataMode::None);
 
+LogicalResult emitDeviceObjectLLVM(
+    llvm::Module *cubeModule, llvm::Module *vectorModule,
+    llvm::StringRef outputPath, const CANNToolchain &toolchain,
+    TempFileRegistry &tempFiles, VFSIMTSizeFixMode vfsimtSizeFixMode,
+    llvm::raw_ostream &diagOS,
+    BishengSchedulerMode schedulerMode,
+    llvm::ArrayRef<BridgeWrapperTU> bridgeWrappers,
+    PrintDTDataMode printMode);
+
 LogicalResult mergeDeviceObjects(llvm::ArrayRef<std::string> deviceObjPaths,
                                  llvm::StringRef outObjPath,
                                  const CANNToolchain &toolchain,

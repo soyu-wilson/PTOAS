@@ -52,17 +52,6 @@
 #include "llvm/Support/raw_ostream.h"
 #include <mutex>
 
-namespace mlir::pto {
-LogicalResult emitDeviceObjectLLVM(
-    llvm::Module *cubeModule, llvm::Module *vectorModule,
-    llvm::StringRef outputPath, const CANNToolchain &toolchain,
-    TempFileRegistry &tempFiles, VFSIMTSizeFixMode vfsimtSizeFixMode,
-    llvm::raw_ostream &diagOS,
-    BishengSchedulerMode schedulerMode,
-    llvm::ArrayRef<BridgeWrapperTU> bridgeWrappers,
-    PrintDTDataMode printMode);
-} // namespace mlir::pto
-
 using namespace mlir;
 using mlir::pto::PTOASContext;
 
